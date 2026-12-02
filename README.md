@@ -80,9 +80,14 @@ Current endpoints:
 | `GET /alerts` | PostgreSQL | Historical pattern alerts |
 | `GET /alerts/{symbol}` | PostgreSQL | Historical alerts for one symbol |
 | `GET /prices/{symbol}` | PostgreSQL | Latest known trade for a symbol |
+| `GET /trades/symbols` | PostgreSQL | Alphabetically sorted, distinct symbols traded today (America/New_York) |
 | `GET /trades/{symbol}?limit=N` | PostgreSQL | Most recent historical trades |
 
 The historical endpoint defaults to 10 trades. The requested limit is clamped to the range **1–100**.
+
+`GET /trades/symbols` returns a JSON string array, such as `["AAPL","MSFT"]`,
+or `[]` when no trades are stored for today's New York trading date. The dashboard
+uses this endpoint to discover trade-history symbols on load and when resuming.
 
 Examples:
 

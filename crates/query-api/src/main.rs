@@ -79,6 +79,7 @@ async fn main() {
         .route("/alerts", get(alerts::all))
         .route("/alerts/{symbol}", get(alerts::symbol))
         .route("/prices/{symbol}", get(get_price))
+        .route("/trades/symbols", get(get_traded_symbols))
         .route("/trades/{symbol}", get(get_trades))
         .with_state(app_state)
         .layer(cors);
@@ -116,6 +117,24 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     match sqlx::query("SELECT 1").execute(&state.postgres).await {
         Ok(_) => (StatusCode::OK, "OK"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable"),
+    }
+}
+
+async fn get_traded_symbols(State(state): State<AppState>) -> impl IntoResponse {
+    let result = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT symbol FROM trades
+         WHERE trade_date = (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date
+         ORDER BY symbol",
+    )
+    .fetch_all(&state.postgres)
+    .await;
+
+    match result {
+        Ok(symbols) => Json(symbols).into_response(),
+        Err(error) => {
+            eprintln!("Postgres traded symbols query error: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Postgres query failed").into_response()
+        }
     }
 }
 
@@ -216,6 +235,70 @@ async fn get_price(State(state): State<AppState>, Path(symbol): Path<String>) ->
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL; uses a session-local temporary table"]
+    async fn traded_symbols_include_only_today_once_in_alphabetical_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("TEST_DATABASE_URL")?)
+            .await?;
+        // Pin one server connection when using a transaction-mode pooler.
+        // Closing the client also rolls this back if an assertion fails.
+        sqlx::query("BEGIN").execute(&pool).await?;
+        // No public tables are read or modified by this test.
+        sqlx::query("CREATE TEMP TABLE trades (symbol TEXT, trade_date DATE) ON COMMIT DROP")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO trades (symbol, trade_date)
+             SELECT symbol, (CURRENT_TIMESTAMP AT TIME ZONE 'America/New_York')::date + days
+             FROM (VALUES ('NVDA', 0), ('AAPL', 0), ('NVDA', 0),
+                          ('OLD', -1), ('FUTURE', 1)) AS samples(symbol, days)",
+        )
+        .execute(&pool)
+        .await?;
+        let app = Router::new()
+            .route("/trades/symbols", get(get_traded_symbols))
+            .route("/trades/{symbol}", get(get_trades))
+            .with_state(AppState {
+                postgres: pool.clone(),
+            });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/trades/symbols")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 10000).await?;
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&bytes)?,
+            ["AAPL", "NVDA"]
+        );
+
+        sqlx::query("DELETE FROM trades").execute(&pool).await?;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/trades/symbols")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 10000).await?;
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&bytes)?,
+            Vec::<String>::new()
+        );
+        sqlx::query("ROLLBACK").execute(&pool).await?;
+        pool.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL; uses a session-local temporary table"]
