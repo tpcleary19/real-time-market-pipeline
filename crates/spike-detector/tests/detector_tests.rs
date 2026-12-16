@@ -539,3 +539,292 @@ fn redelivered_history_after_replay_emits_nothing() {
     // At-least-once: Kafka redelivers records after a crash before offset store.
     assert!(feed_all(&mut d, &s).is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// R1/R2 skeptic fixes. Written against docs/spike-detector-r1-r2-contract.md (behaviour only).
+// ---------------------------------------------------------------------------------------------
+mod r1_r2 {
+    use super::*;
+    use chrono::{DateTime, Duration, Utc};
+    use spike_detector::kafka::{SeedEvent, SeedPlan, plan_seeds};
+
+    fn secs(s: i64) -> Duration {
+        Duration::seconds(s)
+    }
+
+    /// `n` accepted trades spread over 50 filler symbols at event offset `ev`, with the given
+    /// processing and Kafka record time. Any 1024-trade stretch triggers one cleanup pass.
+    fn fill(
+        d: &mut Detector,
+        n: i64,
+        id_base: i64,
+        ev: i64,
+        proc_t: DateTime<Utc>,
+        rec: Option<DateTime<Utc>>,
+    ) {
+        for i in 0..n {
+            let t = trade(&format!("F{}", i % 50), id_base + i, 50.0, ev);
+            d.observe_at(&t, proc_t, rec);
+        }
+    }
+
+    // ---- R1 ----
+
+    // A consumer stall longer than the window moves processing time far ahead, but the
+    // backlog's record times stay close together and event time continues where it left off.
+    #[test]
+    fn r1_stall_longer_than_window_keeps_baseline_and_cooldown() {
+        let mut d = det();
+        let p0 = detected();
+        d.observe_at(&trade("A", 1, 100.0, 0), p0, Some(at(0)));
+        let first = d.observe_at(&trade("A", 2, 106.0, 30), p0, Some(at(30)));
+        assert_eq!(first.len(), 1, "UP fires before the stall");
+
+        // Stall: 1 hour of processing time, record times barely move.
+        let p1 = p0 + secs(3600);
+        fill(&mut d, 1100, 1000, 40, p1, Some(at(40)));
+        assert_eq!(d.stats().evicted_symbols, 0, "nothing idle in record time");
+
+        // Cooldown survived: a further UP vs the old baseline is suppressed.
+        let before = d.stats().suppressed_by_cooldown;
+        assert!(
+            d.observe_at(&trade("A", 3, 107.0, 50), p1, Some(at(50)))
+                .is_empty()
+        );
+        assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
+
+        // Baseline survived: DOWN is measured against the pre-stall 100.0 at t0.
+        let down = d.observe_at(&trade("A", 4, 94.0, 70), p1, Some(at(70)));
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].direction, Direction::Down);
+        assert_eq!(down[0].baseline_price, 100.0);
+        assert_eq!(down[0].baseline_timestamp, at(0));
+    }
+
+    // The converse: record time racing ahead (fast replay) while processing time is flat
+    // must not evict either; eviction needs idleness in BOTH clocks.
+    #[test]
+    fn r1_record_time_jump_alone_does_not_evict() {
+        let mut d = det();
+        let p0 = detected();
+        d.observe_at(&trade("A", 1, 100.0, 0), p0, Some(at(0)));
+        d.observe_at(&trade("A", 2, 106.0, 30), p0, Some(at(30)));
+        fill(&mut d, 1100, 1000, 40, p0, Some(at(7200)));
+        assert_eq!(d.stats().evicted_symbols, 0);
+        let before = d.stats().suppressed_by_cooldown;
+        assert!(
+            d.observe_at(&trade("A", 3, 107.0, 50), p0, Some(at(7250)))
+                .is_empty()
+        );
+        assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
+    }
+
+    // A symbol poisoned by a far-future trade must not affect others, stays "late" for a
+    // while, and recovers once it has been idle for a window in both processing and record time.
+    #[test]
+    fn r1_symbol_poisoned_by_future_trade_still_recovers() {
+        let mut d = det();
+        let p0 = detected();
+        d.observe_at(&trade("QQQ", 1, 100.0, 0), p0, Some(at(0)));
+        d.observe_at(&trade("POIS", 1, 1.0, 100_000), p0, Some(at(0)));
+        fill(&mut d, 1100, 1000, 1, p0, Some(at(1)));
+
+        assert_eq!(
+            d.observe_at(&trade("QQQ", 2, 110.0, 5), p0, Some(at(5)))
+                .len(),
+            1,
+            "other symbols are unaffected by the poisoned one"
+        );
+        // Real POIS trades are late; they must not refresh its idle clock.
+        assert!(
+            d.observe_at(&trade("POIS", 2, 100.0, 10), p0, Some(at(10)))
+                .is_empty()
+        );
+        assert_eq!(d.stats().out_of_order, 1);
+
+        // A window (+1s) later in both clocks, with nothing accepted for POIS: evicted.
+        let p1 = p0 + secs(601);
+        fill(&mut d, 1100, 5000, 700, p1, Some(at(700)));
+        assert!(d.stats().evicted_symbols >= 1);
+
+        assert!(
+            d.observe_at(&trade("POIS", 3, 100.0, 800), p1, Some(at(800)))
+                .is_empty()
+        );
+        let ev = d.observe_at(&trade("POIS", 4, 110.0, 801), p1, Some(at(801)));
+        assert_eq!(ev.len(), 1, "POIS recovered with a fresh window");
+        assert_eq!(ev[0].baseline_price, 100.0);
+    }
+
+    // observe(t, d) must stay equivalent to observe_at(t, d, None): processing-time only.
+    #[test]
+    fn r1_without_record_time_idle_eviction_uses_processing_time() {
+        let mut d = det();
+        let p0 = detected();
+        feed(&mut d, &trade("A", 1, 100.0, 0));
+        d.observe_at(&trade("A", 2, 106.0, 30), p0, None);
+        let p1 = p0 + secs(3600);
+        for i in 0..1100 {
+            d.observe_at(
+                &trade(&format!("F{}", i % 50), 1000 + i, 50.0, 40),
+                p1,
+                None,
+            );
+        }
+        assert!(d.stats().evicted_symbols >= 1, "A idle in processing time");
+    }
+
+    // ---- R2 ----
+
+    fn seed(sym: &str, dir: Direction, off: i64) -> SeedEvent {
+        SeedEvent {
+            symbol: sym.into(),
+            direction: dir,
+            at: at(off),
+        }
+    }
+
+    fn find(plan: &SeedPlan, sym: &str, dir: Direction) -> Option<DateTime<Utc>> {
+        plan.apply
+            .iter()
+            .find(|(s, d, _)| s == sym && *d == dir)
+            .map(|(_, _, t)| *t)
+    }
+
+    // Several seeds for one pair, one future-dated: only that event is dropped.
+    #[test]
+    fn r2_plan_filters_per_event_not_per_pair() {
+        let events = vec![
+            seed("A", Direction::Up, 50),
+            seed("A", Direction::Up, 5000), // bogus: reference 500 + skew 300 = 800
+            seed("A", Direction::Up, 400),
+            seed("B", Direction::Down, 5000), // only bogus
+            seed("C", Direction::Up, 100),
+        ];
+        let plan = plan_seeds(&events, at(500), 300);
+        assert_eq!(
+            find(&plan, "A", Direction::Up),
+            Some(at(400)),
+            "newest VALID seed wins"
+        );
+        assert_eq!(find(&plan, "B", Direction::Down), None);
+        assert_eq!(find(&plan, "C", Direction::Up), Some(at(100)));
+        assert_eq!(plan.apply.len(), 2);
+        assert_eq!(plan.ignored, 2);
+        assert!(plan.dropped_pairs.contains(&("A".into(), Direction::Up)));
+        assert!(plan.dropped_pairs.contains(&("B".into(), Direction::Down)));
+        assert!(!plan.dropped_pairs.contains(&("C".into(), Direction::Up)));
+        assert_eq!(plan.dropped_pairs.len(), 2);
+    }
+
+    #[test]
+    fn r2_plan_boundary_reference_plus_skew_is_valid() {
+        let events = vec![seed("A", Direction::Up, 800), seed("B", Direction::Up, 801)];
+        let plan = plan_seeds(&events, at(500), 300);
+        assert_eq!(find(&plan, "A", Direction::Up), Some(at(800)));
+        assert_eq!(find(&plan, "B", Direction::Up), None);
+        assert_eq!(plan.ignored, 1);
+        assert!(plan.dropped_pairs.contains(&("B".into(), Direction::Up)));
+    }
+
+    #[test]
+    fn r2_plan_of_nothing_is_empty() {
+        let plan = plan_seeds(&[], at(0), 300);
+        assert!(plan.apply.is_empty() && plan.dropped_pairs.is_empty());
+        assert_eq!(plan.ignored, 0);
+    }
+
+    /// Replay-derived state for three pairs, each fired at event time 100:
+    /// A UP, B DOWN, C UP. Cooldown (600 s) therefore runs to 700.
+    fn replayed() -> Detector {
+        let mut d = det();
+        for (sym, up) in [("A", true), ("B", false), ("C", true)] {
+            let p = if up { 106.0 } else { 94.0 };
+            assert!(feed(&mut d, &trade(sym, 1, 100.0, 0)).is_empty());
+            assert_eq!(feed(&mut d, &trade(sym, 2, p, 100)).len(), 1, "{sym} fires");
+        }
+        d
+    }
+
+    /// True if another same-direction spike at event time 200 is suppressed by cooldown.
+    fn suppressed_at_200(d: &mut Detector, sym: &str, up: bool) -> bool {
+        let price = if up { 107.0 } else { 93.0 };
+        let id = 100 + sym.len() as i64 + up as i64;
+        let before = d.stats().suppressed_by_cooldown;
+        let ev = feed(d, &trade(sym, id, price, 200));
+        let sup = d.stats().suppressed_by_cooldown == before + 1;
+        assert_eq!(ev.is_empty(), sup, "{sym}: emitted XOR suppressed");
+        sup
+    }
+
+    // Skeptic R2: the newest published event of a pair is dropped as bogus. The pair must not
+    // be reset (it keeps its replay-derived cooldown); a pair with no seed at all (an event
+    // that was never published) is cleared on a complete read.
+    #[test]
+    fn r2_complete_read_never_resets_pair_whose_seed_was_dropped() {
+        let mut d = replayed();
+        let events = vec![
+            seed("A", Direction::Up, 100),
+            seed("A", Direction::Up, 5000),   // dropped newest for A
+            seed("B", Direction::Down, 5000), // B's only seed dropped
+        ];
+        let plan = plan_seeds(&events, at(500), 300);
+        d.apply_seed_plan(&plan, true);
+        assert!(
+            suppressed_at_200(&mut d, "A", true),
+            "A: valid older seed applies"
+        );
+        assert!(
+            suppressed_at_200(&mut d, "B", false),
+            "B: dropped seed must not reset the replay-derived cooldown"
+        );
+        assert!(
+            !suppressed_at_200(&mut d, "C", true),
+            "C: not published, complete read removes the replay artifact"
+        );
+    }
+
+    #[test]
+    fn r2_incomplete_read_removes_nothing() {
+        let mut d = replayed();
+        let events = vec![
+            seed("A", Direction::Up, 100),
+            seed("B", Direction::Down, 5000),
+        ];
+        let plan = plan_seeds(&events, at(500), 300);
+        d.apply_seed_plan(&plan, false);
+        assert!(suppressed_at_200(&mut d, "A", true));
+        assert!(suppressed_at_200(&mut d, "B", false));
+        assert!(suppressed_at_200(&mut d, "C", true), "partial read keeps C");
+    }
+
+    // A bogus future seed must not suppress real spikes after the real cooldown has elapsed.
+    #[test]
+    fn r2_dropped_future_seed_does_not_extend_cooldown() {
+        for complete in [true, false] {
+            let mut d = replayed();
+            let events = vec![
+                seed("A", Direction::Up, 100),
+                seed("A", Direction::Up, 5000),
+            ];
+            d.apply_seed_plan(&plan_seeds(&events, at(500), 300), complete);
+            // Real cooldown (100 + 600) is over at 700; baseline is then the 106 trade.
+            let ev = feed(&mut d, &trade("A", 9, 120.0, 700));
+            assert_eq!(
+                ev.len(),
+                1,
+                "complete={complete}: UP allowed after cooldown"
+            );
+        }
+    }
+
+    // A published seed (valid) is honoured exactly even if replay produced nothing.
+    #[test]
+    fn r2_valid_seed_suppresses_republish_on_fresh_detector() {
+        let mut d = det();
+        feed(&mut d, &trade("A", 1, 100.0, 0));
+        let plan = plan_seeds(&[seed("A", Direction::Up, 100)], at(500), 300);
+        d.apply_seed_plan(&plan, true);
+        assert!(suppressed_at_200(&mut d, "A", true));
+    }
+}
