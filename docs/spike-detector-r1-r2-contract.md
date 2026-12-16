@@ -52,7 +52,8 @@ impl Detector {
     ///  - every pair in `plan.apply` is set (override) to its `at`;
     ///  - if `complete` (the topic tail was read to the high watermark): every OTHER pair that is neither in `plan.apply` nor in `plan.dropped_pairs` is removed (replay artifacts of events that were never published);
     ///  - if not `complete`: no removal at all; `apply` pairs get max(existing, at)... see below;
-    ///  - a pair in `dropped_pairs` but not in `apply` keeps its replay-derived value in both modes.
+    ///  - a pair in `dropped_pairs` but not in `apply` keeps its replay-derived value in both modes;
+    ///  - a pair in BOTH `apply` and `dropped_pairs` (valid older seed, bogus newer one) uses max(existing replay-derived, at) even when `complete`, because the newest real event is unknown and a duplicate inside a real cooldown is worse than a suppressed spike.
     pub fn apply_seed_plan(&mut self, plan: &SeedPlan, complete: bool);
 }
 ```
