@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         reference,
                         settings.max_future_skew_seconds,
                     );
-                    for (sym, dir, at) in &ignored {
+                    for (sym, dir, at) in ignored.iter().take(20) {
                         eprintln!(
                             "{} WARNING ignoring cooldown seed {} {} at {at}: later than replay time {reference} + {}s",
                             Local::now(),
@@ -67,9 +67,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             settings.max_future_skew_seconds
                         );
                     }
+                    if ignored.len() > 20 {
+                        eprintln!(
+                            "{} WARNING ... and {} more ignored cooldown seeds",
+                            Local::now(),
+                            ignored.len() - 20
+                        );
+                    }
                     if read.complete {
-                        // Exact record of what was published: authoritative.
-                        detector.reset_cooldowns();
+                        // Exact record of what was published: authoritative, except for a
+                        // pair whose published events were ALL dropped as future: nothing
+                        // usable is known about it, so its replay-derived cooldown stays.
+                        let kept_pairs: std::collections::HashSet<_> =
+                            kept.iter().map(|(s, d, _)| (s.clone(), *d)).collect();
+                        let unusable: std::collections::HashSet<_> = ignored
+                            .iter()
+                            .map(|(s, d, _)| (s.clone(), *d))
+                            .filter(|k| !kept_pairs.contains(k))
+                            .collect();
+                        detector.reset_cooldowns_except(&unusable);
                     }
                     for (symbol, dir, at) in &kept {
                         if read.reached_end {
@@ -81,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     eprintln!(
-                        "{} cooldown seeded: {} pair(s) used, {} ignored (future), {} foreign-schema events skipped, mode={}",
+                        "{} cooldown seeded: {} pair(s) used, {} event(s) ignored (future), {} foreign-schema events skipped, mode={}",
                         Local::now(),
                         kept.len(),
                         ignored.len(),
@@ -148,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     settings.max_future_skew_seconds,
                 ) {
                     Parsed::Trade(trade) => {
-                        for event in detector.observe(&trade, now) {
+                        for event in detector.observe_at(&trade, now, record_time(&msg)) {
                             eprintln!(
                                 "{} SPIKE symbol={} dir={} change_pct={} event_id={}",
                                 Local::now(), event.symbol, event.direction.as_str(),
@@ -249,4 +265,11 @@ async fn wait_for_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+/// Kafka record time (producer/broker timestamp) of a message, if it has one.
+fn record_time(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<chrono::DateTime<Utc>> {
+    msg.timestamp()
+        .to_millis()
+        .and_then(chrono::DateTime::from_timestamp_millis)
 }

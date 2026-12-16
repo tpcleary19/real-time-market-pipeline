@@ -11,7 +11,7 @@ use crate::event::{Direction, SCHEMA_VERSION, SpikeEvent, event_id};
 use crate::window::{Admit, Entry, SymbolWindow};
 use chrono::{DateTime, Duration, Utc};
 use market_events::Trade;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -49,6 +49,8 @@ pub struct Detector {
     /// Latest injected processing time (`detected_at`); drives idle-symbol cleanup, so one
     /// symbol's event times can never affect another symbol's state.
     proc_now: Option<DateTime<Utc>>,
+    /// Kafka record time of the latest observed trade; the second clock of idle-symbol cleanup.
+    record_now: Option<DateTime<Utc>>,
     observed: u64,
     stats: Stats,
 }
@@ -83,6 +85,7 @@ impl Detector {
             windows: HashMap::new(),
             cooldown: Cooldown::new(cooldown),
             proc_now: None,
+            record_now: None,
             observed: 0,
             stats: Stats::default(),
         }
@@ -90,7 +93,24 @@ impl Detector {
 
     /// Feed one trade. Returns 0 or 1 events (up and down cannot both hold against one baseline).
     /// Invalid, duplicate and out-of-order trades are dropped and counted; this never panics.
+    ///
+    /// Without a Kafka record time the trade's own time stands in for it (see [`Self::observe_at`]).
     pub fn observe(&mut self, trade: &Trade, detected_at: DateTime<Utc>) -> Vec<SpikeEvent> {
+        self.observe_at(trade, detected_at, None)
+    }
+
+    /// Like [`Self::observe`] with the Kafka record time of the message (`None` = unknown, the
+    /// trade time is used). A symbol is evicted as idle only when it is idle by more than the
+    /// window in BOTH processing time and record time. After a consumer stall or broker outage
+    /// the backlog is close together in record time, so state that is still valid in event
+    /// time survives; a symbol poisoned by a future-dated trade still recovers, because its
+    /// record time (when it was produced) is not in the future.
+    pub fn observe_at(
+        &mut self,
+        trade: &Trade,
+        detected_at: DateTime<Utc>,
+        record_time: Option<DateTime<Utc>>,
+    ) -> Vec<SpikeEvent> {
         if !valid_symbol(&trade.symbol)
             || !trade.price.is_finite()
             || trade.price <= 0.0
@@ -102,6 +122,10 @@ impl Detector {
         self.observed += 1;
         let proc_now = self.proc_now.map_or(detected_at, |p| p.max(detected_at));
         self.proc_now = Some(proc_now);
+        let record = record_time
+            .filter(|r| timestamp_in_range(*r))
+            .unwrap_or(trade.timestamp);
+        self.record_now = Some(record);
         if self.observed.is_multiple_of(CLEANUP_EVERY) {
             self.cleanup();
         }
@@ -134,7 +158,7 @@ impl Detector {
         }
         self.stats.trades_accepted += 1;
         self.stats.evicted_by_cap += win.take_cap_evictions();
-        win.touch(proc_now);
+        win.touch(proc_now, record);
 
         let Some(base) = win.baseline() else {
             return Vec::new();
@@ -171,17 +195,24 @@ impl Detector {
         }]
     }
 
-    /// Drop symbols with no ACCEPTED trade for more than `window` of processing time, then
-    /// prune finished cooldowns per symbol. Event times of other symbols play no role, so a
-    /// symbol poisoned by a future-dated trade recovers on its own.
+    /// Drop symbols with no ACCEPTED trade for more than `window` of processing time AND of
+    /// record time, then prune finished cooldowns per symbol. Event times of other symbols play
+    /// no role, so a symbol poisoned by a future-dated trade recovers on its own.
     fn cleanup(&mut self) {
         let Some(now) = self.proc_now else { return };
-        let cutoff = now
-            .checked_sub_signed(self.window)
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let min = DateTime::<Utc>::MIN_UTC;
+        let cutoff = now.checked_sub_signed(self.window).unwrap_or(min);
+        let record_now = self.record_now;
+        let window = self.window;
         let before = self.windows.len();
-        self.windows
-            .retain(|_, w| w.last_activity().is_some_and(|a| a >= cutoff));
+        // Distance, not difference: with the trade time standing in for an unknown record
+        // time, a poisoned symbol is far AHEAD of the current record and must count as idle.
+        self.windows.retain(|_, w| {
+            w.last_activity().is_some_and(|a| a >= cutoff)
+                || w.last_record()
+                    .zip(record_now)
+                    .is_some_and(|(r, n)| (n - r).abs() <= window)
+        });
         self.stats.evicted_symbols += (before - self.windows.len()) as u64;
         let windows = &self.windows;
         self.cooldown
@@ -191,6 +222,12 @@ impl Detector {
     /// Highest event time of any retained symbol (reference for sanity-checking seeds).
     pub fn max_event_time(&self) -> Option<DateTime<Utc>> {
         self.windows.values().filter_map(|w| w.latest()).max()
+    }
+
+    /// Forget cooldown state of every pair not in `keep` (pairs whose published seed was
+    /// unusable keep their replay-derived value).
+    pub fn reset_cooldowns_except(&mut self, keep: &HashSet<(String, Direction)>) {
+        self.cooldown.retain_pairs(keep);
     }
 
     /// Forget all cooldown state (used before seeding it from already-published events).
@@ -348,11 +385,13 @@ mod tests {
     fn future_dated_symbol_does_not_affect_others_and_recovers_by_processing_time() {
         let mut d = Detector::new(cfg());
         let p0 = now();
-        d.observe(&t("QQQ", 1, 100.0, 0), p0);
-        d.observe(&t("POIS", 1, 1.0, 100_000), p0); // far ahead in event time
+        // Record time = when the message was produced (real time), never in the future.
+        let rec = |s: i64| Some(t("X", 0, 1.0, s).timestamp);
+        d.observe_at(&t("QQQ", 1, 100.0, 0), p0, rec(0));
+        d.observe_at(&t("POIS", 1, 1.0, 100_000), p0, rec(0)); // far ahead in event time
         // 1100 trades on other symbols force cleanup passes (>1024 observations).
         for i in 0..1100 {
-            d.observe(&t(&format!("F{}", i % 50), i + 1, 50.0, 1), p0);
+            d.observe_at(&t(&format!("F{}", i % 50), i + 1, 50.0, 1), p0, rec(1));
         }
         assert_eq!(
             d.observe(&t("QQQ", 2, 110.0, 5), p0).len(),
@@ -365,10 +404,14 @@ mod tests {
         // After > window of processing time with nothing accepted for POIS it is evicted.
         let later = p0 + Duration::seconds(601);
         for i in 0..1100 {
-            d.observe(&t(&format!("F{}", i % 50), 5000 + i, 50.0, 2), later);
+            d.observe_at(
+                &t(&format!("F{}", i % 50), 5000 + i, 50.0, 2),
+                later,
+                rec(601),
+            );
         }
-        d.observe(&t("POIS", 3, 100.0, 20), later);
-        let ev = d.observe(&t("POIS", 4, 110.0, 21), later);
+        d.observe_at(&t("POIS", 3, 100.0, 20), later, rec(601));
+        let ev = d.observe_at(&t("POIS", 4, 110.0, 21), later, rec(602));
         assert_eq!(ev.len(), 1, "POIS recovered");
     }
 

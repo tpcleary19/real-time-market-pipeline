@@ -380,7 +380,11 @@ pub async fn assign_and_warm_up(
             if let Parsed::Trade(t) =
                 parse_trade(msg.payload(), reference, s.max_future_skew_seconds)
             {
-                detector.observe(&t, Utc::now()); // events intentionally discarded
+                let rec = msg
+                    .timestamp()
+                    .to_millis()
+                    .and_then(DateTime::from_timestamp_millis);
+                detector.observe_at(&t, Utc::now(), rec); // events intentionally discarded
             }
             replayed += 1;
         }
@@ -478,6 +482,7 @@ pub type CooldownSeeds = Vec<(String, Direction, DateTime<Utc>)>;
 
 /// Result of reading the tail of the output topic.
 pub struct SeedRead {
+    /// Every published event read (symbol, direction, `current_timestamp`), unfiltered.
     pub seeds: CooldownSeeds,
     /// True only if everything from `since_ms` to the high watermark was read. A partial read
     /// (tail cap or time budget) must only be MERGED into existing cooldowns, never replace them.
@@ -496,8 +501,8 @@ const SEED_TAIL_RECORDS: i64 = 100_000;
 
 /// Read the tail of the output topic (records with Kafka timestamp >= `since_ms`, at most the
 /// newest [`SEED_TAIL_RECORDS`] per partition, up to the high watermark at the time of the
-/// call) and return, per `(symbol, direction)`, the latest published event's
-/// `current_timestamp`. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
+/// call) and return every published event's `(symbol, direction, current_timestamp)`; the
+/// caller filters them with [`filter_seeds`] and keeps the newest usable one per pair. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
 /// usable was read (e.g. the topic does not exist) and the caller keeps existing cooldowns.
 pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, String> {
     let topic = s.output_topic.as_str();
@@ -559,7 +564,7 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
             ends.insert(p, high);
         }
     }
-    let mut latest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut events: CooldownSeeds = Vec::new();
     let mut foreign_schema = 0u64;
     if !ends.is_empty() {
         consumer
@@ -584,12 +589,10 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
                         if ev.schema_version != crate::event::SCHEMA_VERSION {
                             foreign_schema += 1;
                         } else {
-                            let slot = latest
-                                .entry((ev.symbol, ev.direction))
-                                .or_insert(ev.current_timestamp);
-                            if ev.current_timestamp > *slot {
-                                *slot = ev.current_timestamp;
-                            }
+                            // Every event is kept: the future-skew filter must judge them one
+                            // at a time, because the newest of a pair may be unusable while
+                            // an older one is valid.
+                            events.push((ev.symbol, ev.direction, ev.current_timestamp));
                         }
                     }
                     if ends
@@ -607,22 +610,36 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
         }
     }
     Ok(SeedRead {
-        seeds: latest.into_iter().map(|((s, d), t)| (s, d, t)).collect(),
+        seeds: events,
         complete,
         reached_end,
         foreign_schema,
     })
 }
 
-/// Drop seeds whose `current_timestamp` is later than `reference + max_skew`: a seed from the
-/// future would suppress real spikes for that pair. Returns `(kept, ignored)`.
+/// Judge published events one at a time. An event whose `current_timestamp` is later than
+/// `reference + max_skew` is dropped (it would suppress real spikes for that pair). Returns
+/// `(kept, ignored)`: `kept` holds, per `(symbol, direction)`, the newest event that is within
+/// the limit; `ignored` holds every dropped event. A pair that appears in `ignored` but not in
+/// `kept` has no usable seed and its replay-derived cooldown must be left alone.
 pub fn filter_seeds(
-    seeds: CooldownSeeds,
+    events: CooldownSeeds,
     reference: DateTime<Utc>,
     max_skew_secs: i64,
-) -> (CooldownSeeds, Vec<(String, Direction, DateTime<Utc>)>) {
+) -> (CooldownSeeds, CooldownSeeds) {
     let limit = reference.checked_add_signed(ChronoDuration::seconds(max_skew_secs));
-    seeds
-        .into_iter()
-        .partition(|(_, _, at)| limit.is_none_or(|l| *at <= l))
+    let mut newest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut ignored = Vec::new();
+    for (sym, dir, at) in events {
+        if limit.is_none_or(|l| at <= l) {
+            let slot = newest.entry((sym, dir)).or_insert(at);
+            if at > *slot {
+                *slot = at;
+            }
+        } else {
+            ignored.push((sym, dir, at));
+        }
+    }
+    let kept = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
+    (kept, ignored)
 }
