@@ -827,4 +827,22 @@ mod r1_r2 {
         d.apply_seed_plan(&plan, true);
         assert!(suppressed_at_200(&mut d, "A", true));
     }
+
+    // Mixed pair (valid older seed + dropped newer one) on a complete read: the newest real
+    // event is unknown, so a later replay-derived cooldown must survive (max, not exact).
+    #[test]
+    fn r2_mixed_pair_keeps_later_replay_derived_cooldown() {
+        let mut d = replayed(); // A UP fired at event time 100, cooldown to 700
+        let events = vec![
+            seed("A", Direction::Up, 50), // valid, earlier than the replay-derived 100
+            seed("A", Direction::Up, 5000), // dropped
+        ];
+        d.apply_seed_plan(&plan_seeds(&events, at(500), 300), true);
+        // 660 is inside the replay-derived cooldown (100..700) but past the seed's (50..650).
+        let before = d.stats().suppressed_by_cooldown;
+        assert!(feed(&mut d, &trade("A", 9, 120.0, 660)).is_empty());
+        assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
+        // And it ends at the replay-derived time, not later.
+        assert_eq!(feed(&mut d, &trade("A", 10, 140.0, 700)).len(), 1);
+    }
 }
