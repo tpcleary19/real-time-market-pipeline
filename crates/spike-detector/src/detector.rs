@@ -40,6 +40,9 @@ pub struct Stats {
     pub evicted_symbols: u64,
     /// Trades discarded early because a symbol exceeded the per-symbol retention cap.
     pub evicted_by_cap: u64,
+    /// Threshold crossings not published because the percentage change (or a price in the
+    /// event) was not finite, or overflowed when rounded. No cooldown is started for them.
+    pub rejected_nonfinite_change: u64,
 }
 
 pub struct Detector {
@@ -163,7 +166,28 @@ impl Detector {
             return Vec::new();
         };
         let pct = (trade.price - base.price) / base.price * 100.0;
-        if !pct.is_finite() || pct.abs() + EPSILON < self.config.threshold_percent {
+        let rounded = (pct * 1e4).round() / 1e4;
+        // Extreme but valid prices (1e-298 then 1e8) overflow the percentage or its rounding;
+        // serde_json would write `null` and poison downstream consumers. Never publish those.
+        if !pct.is_finite()
+            || !rounded.is_finite()
+            || !base.price.is_finite()
+            || !trade.price.is_finite()
+        {
+            self.stats.rejected_nonfinite_change += 1;
+            let n = self.stats.rejected_nonfinite_change;
+            if n.is_power_of_two() {
+                eprintln!(
+                    "{} WARNING spike not published: non-finite percentage change (symbol={} baseline={} current={}); {n} so far",
+                    chrono::Local::now(),
+                    trade.symbol,
+                    base.price,
+                    trade.price
+                );
+            }
+            return Vec::new();
+        }
+        if pct.abs() + EPSILON < self.config.threshold_percent {
             return Vec::new();
         }
         let direction = if pct > 0.0 {
@@ -186,7 +210,7 @@ impl Detector {
             direction,
             baseline_price: base.price,
             current_price: trade.price,
-            percentage_change: (pct * 1e4).round() / 1e4,
+            percentage_change: rounded,
             window_seconds: self.config.window_seconds,
             baseline_timestamp: base.ts,
             current_timestamp: trade.timestamp,
@@ -432,6 +456,23 @@ mod tests {
         d.observe_at(&t("POIS", 3, 100.0, 20), later, rec(601));
         let ev = d.observe_at(&t("POIS", 4, 110.0, 21), later, rec(602));
         assert_eq!(ev.len(), 1, "POIS recovered");
+    }
+
+    #[test]
+    fn overflowing_percentage_change_is_rejected_without_cooldown() {
+        let mut d = Detector::new(cfg());
+        d.observe(&t("A", 1, 1e-298, 0), now());
+        assert!(d.observe(&t("A", 2, 1e8, 1), now()).is_empty());
+        assert_eq!(d.stats().rejected_nonfinite_change, 1);
+        assert_eq!(d.stats().spikes_detected, 0);
+        // No cooldown was started: a later finite spike on the same pair still fires.
+        let ev = d.observe(&t("A", 3, 1e8, 700), now());
+        assert!(ev.iter().all(|e| e.percentage_change.is_finite()));
+        let mut d = Detector::new(cfg());
+        d.observe(&t("B", 1, 100.0, 0), now());
+        let up = d.observe(&t("B", 2, 110.0, 1), now());
+        assert_eq!(up.len(), 1);
+        assert_eq!(d.stats().rejected_nonfinite_change, 0);
     }
 
     #[test]
