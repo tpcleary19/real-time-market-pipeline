@@ -75,7 +75,7 @@ Replaying `window + cooldown + 60 s` rebuilds windows but not the cooldown phase
 - This also covers a crash after publishing but before the offset commit: the re-processed record is suppressed by the seeded cooldown instead of a later trade firing a second event with a different `event_id`.
 
 ### Future CreateTime on the last committed record
-The Kafka timestamp of record `C-1` is clamped to wall-clock now before it is used for the warm-up lookback and the seed-read start; a timestamp more than `SPIKE_MAX_FUTURE_SKEW_SECONDS` ahead logs a WARNING. A seed read whose start would still lie in the future is treated as **incomplete** (nothing is reset) with a WARNING.
+If the Kafka timestamp of record `C-1` is more than `SPIKE_MAX_FUTURE_SKEW_SECONDS` ahead of wall-clock now, it is not used: clamping it to now would still select that very record (it is the only one at or after `now - lookback`) and warm-up would replay a single record. The record's own trade time is used as the lookback reference instead (wall-clock now if the payload is unreadable), and a WARNING is logged. The same reference sets the seed-read start. A seed read whose start would still lie in the future is treated as **incomplete** (nothing is reset) with a WARNING. Verified against a broker with `skeptic_future_create_time_on_last_committed_record_keeps_restart_state`.
 
 ### Startup offsets and shutdown
 - A partition with no committed offset resolves to the low/high watermark per `SPIKE_AUTO_OFFSET_RESET` and that resolved start is **committed at startup**, so with `latest` records produced while the service is down are not skipped on later restarts. The default stays `latest`.

@@ -463,13 +463,30 @@ async fn warm_start_offset(
         warn("record has no timestamp".into());
         return None;
     };
-    let (ts, future) = clamp_record_ts(ts, Utc::now().timestamp_millis(), max_skew_secs);
-    if future {
-        warn(
-            "its Kafka timestamp is in the future; using wall-clock now for the lookback instead"
-                .into(),
+    let (clamped, future) = clamp_record_ts(ts, Utc::now().timestamp_millis(), max_skew_secs);
+    let ts = if future {
+        // A bogus future CreateTime: clamping to now would still land on this very record
+        // (the only one at or after now - lookback). Its own trade time is the better
+        // reference for "when did this record really happen"; fall back to now if unreadable.
+        let trade_ms = msg
+            .payload()
+            .and_then(|b| serde_json::from_slice::<Trade>(b).ok())
+            .map(|t| t.timestamp.timestamp_millis())
+            .filter(|t| *t <= clamped);
+        eprintln!(
+            "{} WARNING partition {p}: Kafka timestamp of committed record {} is in the future; using {} for the warm-up lookback",
+            chrono::Local::now(),
+            c - 1,
+            if trade_ms.is_some() {
+                "its trade time"
+            } else {
+                "wall-clock now"
+            }
         );
-    }
+        trade_ms.unwrap_or(clamped)
+    } else {
+        clamped
+    };
     ref_ts.push(ts);
     let mut q = TopicPartitionList::new();
     if let Err(x) = q.add_partition_offset(topic, p, Offset::Offset(ts - lookback_ms)) {
