@@ -29,6 +29,8 @@ pub struct SymbolWindow {
     cap: Option<usize>,
     /// Processing time (injected clock) of the last ACCEPTED trade.
     last_activity: Option<DateTime<Utc>>,
+    /// Kafka record time of the last ACCEPTED trade (or the trade time if none was supplied).
+    last_record: Option<DateTime<Utc>>,
     cap_evictions: u64,
     entries: VecDeque<(Entry, TradeKey)>,
     ids: HashSet<TradeKey>,
@@ -44,8 +46,13 @@ impl SymbolWindow {
         }
     }
 
-    pub fn touch(&mut self, at: DateTime<Utc>) {
+    pub fn touch(&mut self, at: DateTime<Utc>, record: Option<DateTime<Utc>>) {
         self.last_activity = Some(at);
+        self.last_record = record;
+    }
+
+    pub fn last_record(&self) -> Option<DateTime<Utc>> {
+        self.last_record
     }
 
     pub fn last_activity(&self) -> Option<DateTime<Utc>> {

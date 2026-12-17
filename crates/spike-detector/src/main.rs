@@ -53,38 +53,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Seeds from the future (bogus or foreign events) would suppress real
                     // spikes: ignore anything beyond the replay's newest event time + skew.
                     let reference = detector.max_event_time().unwrap_or_else(Utc::now);
-                    let (kept, ignored) = kafka::filter_seeds(
-                        read.seeds,
-                        reference,
-                        settings.max_future_skew_seconds,
-                    );
-                    for (sym, dir, at) in &ignored {
+                    let plan =
+                        kafka::plan_seeds(&read.seeds, reference, settings.max_future_skew_seconds);
+                    for e in read
+                        .seeds
+                        .iter()
+                        .filter(|e| {
+                            plan.dropped_pairs
+                                .contains(&(e.symbol.clone(), e.direction))
+                        })
+                        .filter(|e| {
+                            reference
+                                .checked_add_signed(chrono::Duration::seconds(
+                                    settings.max_future_skew_seconds,
+                                ))
+                                .is_some_and(|l| e.at > l)
+                        })
+                        .take(20)
+                    {
                         eprintln!(
-                            "{} WARNING ignoring cooldown seed {} {} at {at}: later than replay time {reference} + {}s",
+                            "{} WARNING ignoring cooldown seed {} {} at {}: later than replay time {reference} + {}s",
                             Local::now(),
-                            kafka::trunc(sym, 40),
-                            dir.as_str(),
+                            kafka::trunc(&e.symbol, 40),
+                            e.direction.as_str(),
+                            e.at,
                             settings.max_future_skew_seconds
                         );
                     }
-                    if read.complete {
-                        // Exact record of what was published: authoritative.
-                        detector.reset_cooldowns();
+                    if plan.ignored > 20 {
+                        eprintln!(
+                            "{} WARNING ... {} cooldown seeds ignored in total",
+                            Local::now(),
+                            plan.ignored
+                        );
                     }
-                    for (symbol, dir, at) in &kept {
-                        if read.reached_end {
-                            // Newest published event of this pair: exact, beats the replay phase.
-                            detector.override_cooldown(symbol, *dir, *at);
-                        } else {
-                            // Budget hit before the end: the newest events may be unread.
-                            detector.seed_cooldown(symbol, *dir, *at);
+                    // Complete read: authoritative except for pairs whose events were dropped.
+                    detector.apply_seed_plan(&plan, read.complete);
+                    if !read.complete && read.reached_end {
+                        // Newest published event of a pair is exact; beats the replay phase.
+                        for (symbol, dir, at) in &plan.apply {
+                            if !plan.dropped_pairs.contains(&(symbol.clone(), *dir)) {
+                                detector.override_cooldown(symbol, *dir, *at);
+                            }
                         }
                     }
                     eprintln!(
-                        "{} cooldown seeded: {} pair(s) used, {} ignored (future), {} foreign-schema events skipped, mode={}",
+                        "{} cooldown seeded: {} pair(s) used, {} event(s) ignored (future), {} foreign-schema events skipped, mode={}",
                         Local::now(),
-                        kept.len(),
-                        ignored.len(),
+                        plan.apply.len(),
+                        plan.ignored,
                         read.foreign_schema,
                         if read.complete {
                             "authoritative"
@@ -148,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     settings.max_future_skew_seconds,
                 ) {
                     Parsed::Trade(trade) => {
-                        for event in detector.observe(&trade, now) {
+                        for event in detector.observe_at(&trade, now, record_time(&msg)) {
                             eprintln!(
                                 "{} SPIKE symbol={} dir={} change_pct={} event_id={}",
                                 Local::now(), event.symbol, event.direction.as_str(),
@@ -249,4 +266,11 @@ async fn wait_for_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+/// Kafka record time (producer/broker timestamp) of a message, if it has one.
+fn record_time(msg: &rdkafka::message::BorrowedMessage<'_>) -> Option<chrono::DateTime<Utc>> {
+    msg.timestamp()
+        .to_millis()
+        .and_then(chrono::DateTime::from_timestamp_millis)
 }

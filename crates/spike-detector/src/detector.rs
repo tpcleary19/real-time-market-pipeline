@@ -8,10 +8,11 @@
 //! Time is event-time only; `detected_at` is injected so tests are deterministic.
 use crate::cooldown::Cooldown;
 use crate::event::{Direction, SCHEMA_VERSION, SpikeEvent, event_id};
+use crate::kafka::SeedPlan;
 use crate::window::{Admit, Entry, SymbolWindow};
 use chrono::{DateTime, Duration, Utc};
 use market_events::Trade;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -39,6 +40,9 @@ pub struct Stats {
     pub evicted_symbols: u64,
     /// Trades discarded early because a symbol exceeded the per-symbol retention cap.
     pub evicted_by_cap: u64,
+    /// Threshold crossings not published because the percentage change (or a price in the
+    /// event) was not finite, or overflowed when rounded. No cooldown is started for them.
+    pub rejected_nonfinite_change: u64,
 }
 
 pub struct Detector {
@@ -49,6 +53,8 @@ pub struct Detector {
     /// Latest injected processing time (`detected_at`); drives idle-symbol cleanup, so one
     /// symbol's event times can never affect another symbol's state.
     proc_now: Option<DateTime<Utc>>,
+    /// Latest Kafka record time seen; the second clock of idle-symbol cleanup.
+    record_now: Option<DateTime<Utc>>,
     observed: u64,
     stats: Stats,
 }
@@ -83,6 +89,7 @@ impl Detector {
             windows: HashMap::new(),
             cooldown: Cooldown::new(cooldown),
             proc_now: None,
+            record_now: None,
             observed: 0,
             stats: Stats::default(),
         }
@@ -91,6 +98,21 @@ impl Detector {
     /// Feed one trade. Returns 0 or 1 events (up and down cannot both hold against one baseline).
     /// Invalid, duplicate and out-of-order trades are dropped and counted; this never panics.
     pub fn observe(&mut self, trade: &Trade, detected_at: DateTime<Utc>) -> Vec<SpikeEvent> {
+        self.observe_at(trade, detected_at, None)
+    }
+
+    /// Like [`Self::observe`] with the Kafka record time of the message (`None` = unknown, then
+    /// idle eviction for that symbol uses processing time only). A symbol is evicted as idle only when it is idle by more than the
+    /// window in BOTH processing time and record time. After a consumer stall or broker outage
+    /// the backlog is close together in record time, so state that is still valid in event
+    /// time survives; a symbol poisoned by a future-dated trade still recovers, because its
+    /// record time (when it was produced) is not in the future.
+    pub fn observe_at(
+        &mut self,
+        trade: &Trade,
+        detected_at: DateTime<Utc>,
+        record_time: Option<DateTime<Utc>>,
+    ) -> Vec<SpikeEvent> {
         if !valid_symbol(&trade.symbol)
             || !trade.price.is_finite()
             || trade.price <= 0.0
@@ -102,6 +124,10 @@ impl Detector {
         self.observed += 1;
         let proc_now = self.proc_now.map_or(detected_at, |p| p.max(detected_at));
         self.proc_now = Some(proc_now);
+        let record = record_time.filter(|r| timestamp_in_range(*r));
+        if let Some(r) = record {
+            self.record_now = Some(self.record_now.map_or(r, |n| n.max(r)));
+        }
         if self.observed.is_multiple_of(CLEANUP_EVERY) {
             self.cleanup();
         }
@@ -134,13 +160,34 @@ impl Detector {
         }
         self.stats.trades_accepted += 1;
         self.stats.evicted_by_cap += win.take_cap_evictions();
-        win.touch(proc_now);
+        win.touch(proc_now, record);
 
         let Some(base) = win.baseline() else {
             return Vec::new();
         };
         let pct = (trade.price - base.price) / base.price * 100.0;
-        if !pct.is_finite() || pct.abs() + EPSILON < self.config.threshold_percent {
+        let rounded = (pct * 1e4).round() / 1e4;
+        // Extreme but valid prices (1e-298 then 1e8) overflow the percentage or its rounding;
+        // serde_json would write `null` and poison downstream consumers. Never publish those.
+        if !pct.is_finite()
+            || !rounded.is_finite()
+            || !base.price.is_finite()
+            || !trade.price.is_finite()
+        {
+            self.stats.rejected_nonfinite_change += 1;
+            let n = self.stats.rejected_nonfinite_change;
+            if n.is_power_of_two() {
+                eprintln!(
+                    "{} WARNING spike not published: non-finite percentage change (symbol={} baseline={} current={}); {n} so far",
+                    chrono::Local::now(),
+                    trade.symbol,
+                    base.price,
+                    trade.price
+                );
+            }
+            return Vec::new();
+        }
+        if pct.abs() + EPSILON < self.config.threshold_percent {
             return Vec::new();
         }
         let direction = if pct > 0.0 {
@@ -163,7 +210,7 @@ impl Detector {
             direction,
             baseline_price: base.price,
             current_price: trade.price,
-            percentage_change: (pct * 1e4).round() / 1e4,
+            percentage_change: rounded,
             window_seconds: self.config.window_seconds,
             baseline_timestamp: base.ts,
             current_timestamp: trade.timestamp,
@@ -171,17 +218,26 @@ impl Detector {
         }]
     }
 
-    /// Drop symbols with no ACCEPTED trade for more than `window` of processing time, then
-    /// prune finished cooldowns per symbol. Event times of other symbols play no role, so a
-    /// symbol poisoned by a future-dated trade recovers on its own.
+    /// Drop symbols with no ACCEPTED trade for more than `window` of processing time AND of
+    /// record time, then prune finished cooldowns per symbol. Event times of other symbols play
+    /// no role, so a symbol poisoned by a future-dated trade recovers on its own.
     fn cleanup(&mut self) {
         let Some(now) = self.proc_now else { return };
-        let cutoff = now
-            .checked_sub_signed(self.window)
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let min = DateTime::<Utc>::MIN_UTC;
+        let cutoff = now.checked_sub_signed(self.window).unwrap_or(min);
+        let record_cutoff = self
+            .record_now
+            .map(|r| r.checked_sub_signed(self.window).unwrap_or(min));
         let before = self.windows.len();
-        self.windows
-            .retain(|_, w| w.last_activity().is_some_and(|a| a >= cutoff));
+        // Idle = idle in processing time AND (when both record times are known) in record time.
+        self.windows.retain(|_, w| {
+            let proc_active = w.last_activity().is_some_and(|a| a >= cutoff);
+            let record_active = match (w.last_record(), record_cutoff) {
+                (Some(r), Some(c)) => r >= c,
+                _ => false,
+            };
+            proc_active || record_active
+        });
         self.stats.evicted_symbols += (before - self.windows.len()) as u64;
         let windows = &self.windows;
         self.cooldown
@@ -191,6 +247,30 @@ impl Detector {
     /// Highest event time of any retained symbol (reference for sanity-checking seeds).
     pub fn max_event_time(&self) -> Option<DateTime<Utc>> {
         self.windows.values().filter_map(|w| w.latest()).max()
+    }
+
+    /// Apply a [`SeedPlan`] to the cooldown table. Every `apply` pair is set to its newest
+    /// valid published event; with `complete` (the topic was read to the end) any other pair
+    /// that is not in `dropped_pairs` is removed (replay artifacts of never-published events).
+    /// A pair whose seeds were all dropped is never reset. A pair with both valid and dropped
+    /// events keeps max(replay-derived, seed): its newest real event is unknown.
+    pub fn apply_seed_plan(&mut self, plan: &SeedPlan, complete: bool) {
+        if complete {
+            let keep: HashSet<(String, Direction)> = plan
+                .apply
+                .iter()
+                .map(|(s, d, _)| (s.clone(), *d))
+                .chain(plan.dropped_pairs.iter().cloned())
+                .collect();
+            self.cooldown.retain_pairs(&keep);
+        }
+        for (sym, dir, at) in &plan.apply {
+            if complete && !plan.dropped_pairs.contains(&(sym.clone(), *dir)) {
+                self.cooldown.set(sym, *dir, *at);
+            } else {
+                self.cooldown.seed(sym, *dir, *at);
+            }
+        }
     }
 
     /// Forget all cooldown state (used before seeding it from already-published events).
@@ -348,11 +428,13 @@ mod tests {
     fn future_dated_symbol_does_not_affect_others_and_recovers_by_processing_time() {
         let mut d = Detector::new(cfg());
         let p0 = now();
-        d.observe(&t("QQQ", 1, 100.0, 0), p0);
-        d.observe(&t("POIS", 1, 1.0, 100_000), p0); // far ahead in event time
+        // Record time = when the message was produced (real time), never in the future.
+        let rec = |s: i64| Some(t("X", 0, 1.0, s).timestamp);
+        d.observe_at(&t("QQQ", 1, 100.0, 0), p0, rec(0));
+        d.observe_at(&t("POIS", 1, 1.0, 100_000), p0, rec(0)); // far ahead in event time
         // 1100 trades on other symbols force cleanup passes (>1024 observations).
         for i in 0..1100 {
-            d.observe(&t(&format!("F{}", i % 50), i + 1, 50.0, 1), p0);
+            d.observe_at(&t(&format!("F{}", i % 50), i + 1, 50.0, 1), p0, rec(1));
         }
         assert_eq!(
             d.observe(&t("QQQ", 2, 110.0, 5), p0).len(),
@@ -365,11 +447,32 @@ mod tests {
         // After > window of processing time with nothing accepted for POIS it is evicted.
         let later = p0 + Duration::seconds(601);
         for i in 0..1100 {
-            d.observe(&t(&format!("F{}", i % 50), 5000 + i, 50.0, 2), later);
+            d.observe_at(
+                &t(&format!("F{}", i % 50), 5000 + i, 50.0, 2),
+                later,
+                rec(601),
+            );
         }
-        d.observe(&t("POIS", 3, 100.0, 20), later);
-        let ev = d.observe(&t("POIS", 4, 110.0, 21), later);
+        d.observe_at(&t("POIS", 3, 100.0, 20), later, rec(601));
+        let ev = d.observe_at(&t("POIS", 4, 110.0, 21), later, rec(602));
         assert_eq!(ev.len(), 1, "POIS recovered");
+    }
+
+    #[test]
+    fn overflowing_percentage_change_is_rejected_without_cooldown() {
+        let mut d = Detector::new(cfg());
+        d.observe(&t("A", 1, 1e-298, 0), now());
+        assert!(d.observe(&t("A", 2, 1e8, 1), now()).is_empty());
+        assert_eq!(d.stats().rejected_nonfinite_change, 1);
+        assert_eq!(d.stats().spikes_detected, 0);
+        // No cooldown was started: a later finite spike on the same pair still fires.
+        let ev = d.observe(&t("A", 3, 1e8, 700), now());
+        assert!(ev.iter().all(|e| e.percentage_change.is_finite()));
+        let mut d = Detector::new(cfg());
+        d.observe(&t("B", 1, 100.0, 0), now());
+        let up = d.observe(&t("B", 2, 110.0, 1), now());
+        assert_eq!(up.len(), 1);
+        assert_eq!(d.stats().rejected_nonfinite_change, 0);
     }
 
     #[test]

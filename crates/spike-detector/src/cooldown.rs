@@ -95,6 +95,11 @@ impl Cooldown {
         );
     }
 
+    /// Keep only the pairs in `keep`.
+    pub fn retain_pairs(&mut self, keep: &std::collections::HashSet<(String, Direction)>) {
+        self.last.retain(|k, _| keep.contains(k));
+    }
+
     /// Forget all cooldown state.
     pub fn clear(&mut self) {
         self.last.clear();

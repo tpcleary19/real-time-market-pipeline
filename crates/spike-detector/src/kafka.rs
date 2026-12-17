@@ -380,7 +380,11 @@ pub async fn assign_and_warm_up(
             if let Parsed::Trade(t) =
                 parse_trade(msg.payload(), reference, s.max_future_skew_seconds)
             {
-                detector.observe(&t, Utc::now()); // events intentionally discarded
+                let rec = msg
+                    .timestamp()
+                    .to_millis()
+                    .and_then(DateTime::from_timestamp_millis);
+                detector.observe_at(&t, Utc::now(), rec); // events intentionally discarded
             }
             replayed += 1;
         }
@@ -473,12 +477,29 @@ async fn warm_start_offset(
     }
 }
 
-/// Cooldown entries recovered from already-published events.
-pub type CooldownSeeds = Vec<(String, Direction, DateTime<Utc>)>;
+/// One already-published event; `at` is its `current_timestamp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedEvent {
+    pub symbol: String,
+    pub direction: Direction,
+    pub at: DateTime<Utc>,
+}
+
+/// What to do with the cooldown table after reading published events (see [`plan_seeds`]).
+#[derive(Debug, Clone, Default)]
+pub struct SeedPlan {
+    /// Per pair with at least one valid event: the newest valid `at`.
+    pub apply: Vec<(String, Direction, DateTime<Utc>)>,
+    /// Pairs with at least one event dropped as bogus (valid ones or not).
+    pub dropped_pairs: std::collections::HashSet<(String, Direction)>,
+    /// Number of individual events ignored.
+    pub ignored: usize,
+}
 
 /// Result of reading the tail of the output topic.
 pub struct SeedRead {
-    pub seeds: CooldownSeeds,
+    /// Every published event read (symbol, direction, `current_timestamp`), unfiltered.
+    pub seeds: Vec<SeedEvent>,
     /// True only if everything from `since_ms` to the high watermark was read. A partial read
     /// (tail cap or time budget) must only be MERGED into existing cooldowns, never replace them.
     pub complete: bool,
@@ -496,8 +517,8 @@ const SEED_TAIL_RECORDS: i64 = 100_000;
 
 /// Read the tail of the output topic (records with Kafka timestamp >= `since_ms`, at most the
 /// newest [`SEED_TAIL_RECORDS`] per partition, up to the high watermark at the time of the
-/// call) and return, per `(symbol, direction)`, the latest published event's
-/// `current_timestamp`. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
+/// call) and return every published event's `(symbol, direction, current_timestamp)`; the
+/// caller filters them with [`filter_seeds`] and keeps the newest usable one per pair. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
 /// usable was read (e.g. the topic does not exist) and the caller keeps existing cooldowns.
 pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, String> {
     let topic = s.output_topic.as_str();
@@ -559,7 +580,7 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
             ends.insert(p, high);
         }
     }
-    let mut latest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut events: Vec<SeedEvent> = Vec::new();
     let mut foreign_schema = 0u64;
     if !ends.is_empty() {
         consumer
@@ -584,12 +605,14 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
                         if ev.schema_version != crate::event::SCHEMA_VERSION {
                             foreign_schema += 1;
                         } else {
-                            let slot = latest
-                                .entry((ev.symbol, ev.direction))
-                                .or_insert(ev.current_timestamp);
-                            if ev.current_timestamp > *slot {
-                                *slot = ev.current_timestamp;
-                            }
+                            // Every event is kept: the future-skew filter must judge them one
+                            // at a time, because the newest of a pair may be unusable while
+                            // an older one is valid.
+                            events.push(SeedEvent {
+                                symbol: ev.symbol,
+                                direction: ev.direction,
+                                at: ev.current_timestamp,
+                            });
                         }
                     }
                     if ends
@@ -607,22 +630,34 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
         }
     }
     Ok(SeedRead {
-        seeds: latest.into_iter().map(|((s, d), t)| (s, d, t)).collect(),
+        seeds: events,
         complete,
         reached_end,
         foreign_schema,
     })
 }
 
-/// Drop seeds whose `current_timestamp` is later than `reference + max_skew`: a seed from the
-/// future would suppress real spikes for that pair. Returns `(kept, ignored)`.
-pub fn filter_seeds(
-    seeds: CooldownSeeds,
-    reference: DateTime<Utc>,
-    max_skew_secs: i64,
-) -> (CooldownSeeds, Vec<(String, Direction, DateTime<Utc>)>) {
+/// Judge published events one at a time. An event is valid iff its `at` is not later than
+/// `reference + max_skew_secs`; later ones would suppress real spikes for that pair and are
+/// ignored. Filtering is per event, never per pair: the newest event of a pair may be bogus
+/// while an older one is valid (for example after a crash during fast catch-up).
+pub fn plan_seeds(events: &[SeedEvent], reference: DateTime<Utc>, max_skew_secs: i64) -> SeedPlan {
     let limit = reference.checked_add_signed(ChronoDuration::seconds(max_skew_secs));
-    seeds
-        .into_iter()
-        .partition(|(_, _, at)| limit.is_none_or(|l| *at <= l))
+    let mut newest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut plan = SeedPlan::default();
+    for e in events {
+        if limit.is_none_or(|l| e.at <= l) {
+            let slot = newest
+                .entry((e.symbol.clone(), e.direction))
+                .or_insert(e.at);
+            if e.at > *slot {
+                *slot = e.at;
+            }
+        } else {
+            plan.ignored += 1;
+            plan.dropped_pairs.insert((e.symbol.clone(), e.direction));
+        }
+    }
+    plan.apply = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
+    plan
 }
