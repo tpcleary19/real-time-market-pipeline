@@ -70,3 +70,18 @@ Partial-read rule (`complete == false`): for `apply` pairs use max(existing repl
 
 ## Test seams the Testing agent can rely on
 Stats counters and `symbol_count()`/`retained_trades()` are unchanged. To observe cooldown state, tests call `observe`/`observe_at` and check for suppression (`Stats::suppressed_by_cooldown`) or emitted events.
+
+## Exact API additions (round 3)
+```rust
+impl Detector {
+    /// Record times later than `detected_at + secs` do not advance `latest_record_time`. Default 300 when never called.
+    /// (A setter, NOT a new field on `Config`, so existing struct-literal `Config {..}` fixtures keep compiling.)
+    pub fn set_max_future_skew_seconds(&mut self, secs: i64);
+
+    /// Partial read (budget hit or tail-capped) that DID reach the high watermark: override every `plan.apply`
+    /// pair exactly to its `at` (mixed pairs included); dropped-only pairs keep the replay value; NO removals.
+    /// Replaces the `override_cooldown` loop currently in main.rs.
+    pub fn apply_seed_plan_reached_end(&mut self, plan: &SeedPlan);
+}
+```
+`apply_seed_plan(&SeedPlan, complete: bool)` keeps its signature. `main.rs` calls `set_max_future_skew_seconds(settings.max_future_skew_seconds)` after `Detector::new`.
