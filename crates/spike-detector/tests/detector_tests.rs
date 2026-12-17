@@ -846,4 +846,69 @@ mod r1_r2 {
         assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
         assert_eq!(feed(&mut d, &trade("A", 10, 140.0, 660)).len(), 1);
     }
+
+    // Partial read that reached the high watermark: every apply pair (mixed included) is set
+    // exactly to its newest valid seed; dropped-only pairs keep the replay value; no removals.
+    #[test]
+    fn r2_reached_end_overrides_apply_pairs_exactly_and_removes_nothing() {
+        let mut d = replayed(); // A UP, B DOWN, C UP all fired at 100 (cooldown to 700)
+        let events = vec![
+            seed("A", Direction::Up, 50), // mixed: valid older + dropped newer
+            seed("A", Direction::Up, 5000),
+            seed("B", Direction::Down, 5000), // dropped only
+        ];
+        d.apply_seed_plan_reached_end(&plan_seeds(&events, at(500), 300));
+        assert!(
+            suppressed_at_200(&mut d, "B", false),
+            "dropped-only keeps replay value"
+        );
+        assert!(
+            suppressed_at_200(&mut d, "C", true),
+            "no removals on a partial read"
+        );
+        // A is exactly the seed (50..650): 640 suppressed, 660 allowed.
+        let before = d.stats().suppressed_by_cooldown;
+        assert!(feed(&mut d, &trade("A", 9, 120.0, 640)).is_empty());
+        assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
+        assert_eq!(feed(&mut d, &trade("A", 10, 140.0, 660)).len(), 1);
+    }
+
+    // Record-time sanity: one bogus far-future Kafka record time must not advance the record
+    // clock, otherwise every symbol looks idle in record time and R1 protection is gone.
+    #[test]
+    fn r1_bogus_future_record_time_does_not_disable_stall_protection() {
+        let mut d = det();
+        d.set_max_future_skew_seconds(300);
+        let p0 = detected();
+        d.observe_at(&trade("A", 1, 100.0, 0), p0, Some(at(0)));
+        assert_eq!(
+            d.observe_at(&trade("A", 2, 106.0, 30), p0, Some(at(30)))
+                .len(),
+            1
+        );
+        d.observe_at(&trade("G", 1, 100.0, 0), p0, Some(at(0))); // will genuinely go idle
+        let year_2090 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2090, 1, 1, 0, 0, 0).unwrap();
+        d.observe_at(&trade("F0", 1, 50.0, 0), p0, Some(year_2090));
+
+        // Stall > window. A is still live in record time (650), the rest of the backlog is at 700.
+        let p1 = p0 + secs(3600);
+        d.observe_at(&trade("A", 3, 101.0, 40), p1, Some(at(650)));
+        fill(&mut d, 1100, 1000, 40, p1, Some(at(700)));
+
+        // G was idle in both clocks (proc +3600, record 700 - 0 > window): evicted. A is live
+        // in record time and every filler (F0 included) was refreshed: all retained.
+        assert_eq!(d.symbol_count(), 51, "A + 50 fillers retained; G evicted");
+        assert!(d.stats().evicted_symbols >= 1);
+
+        // A kept its baseline (100.0 at t0) and cooldown.
+        let before = d.stats().suppressed_by_cooldown;
+        assert!(
+            d.observe_at(&trade("A", 4, 107.0, 50), p1, Some(at(700)))
+                .is_empty()
+        );
+        assert_eq!(d.stats().suppressed_by_cooldown, before + 1);
+        let down = d.observe_at(&trade("A", 5, 94.0, 70), p1, Some(at(700)));
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].baseline_price, 100.0);
+    }
 }
