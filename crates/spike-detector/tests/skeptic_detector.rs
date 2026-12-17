@@ -326,30 +326,37 @@ fn skeptic_trade_id_extremes() {
     assert!(e[0].event_id.starts_with(&format!("I-UP-{}-", i64::MAX)));
 }
 
-// ---- Round 3: processing-time eviction ----
+// ---- Round 3: processing-time eviction (R1) ----
 
-/// Idle eviction now runs on PROCESSING time. If consumption stalls for longer than the
-/// window (broker outage, long GC/pause, network partition) while event times do not move,
-/// the first cleanup after the stall evicts every symbol not yet touched since the stall,
-/// even though their windows and cooldowns are still current in event time.
-/// (a) a baseline that is 5 s old in event time is gone, so a real spike is lost;
-/// (b) a cooldown 3 s old in event time is pruned, so a second UP fires inside the cooldown.
+/// Consumer stall longer than the window (broker outage, long GC/pause, network partition):
+/// processing time (`detected_at`) jumps by 660 s, but the backlog's Kafka record times are
+/// close together and event time continues from before the stall. Every trade is fed with its
+/// record time (== its trade time, like a live feed), as the service does via `observe_at`.
+/// The first cleanup after the stall must NOT evict state that is current in event/record time:
+/// (a) a baseline 5 s old in event time must still be there, so the 6 % move is a spike;
+/// (b) a cooldown 3 s old in event time must still be there, so no second UP fires.
 #[test]
 fn skeptic_processing_stall_keeps_event_time_state() {
     let mut d = Detector::new(cfg(600, 600));
     let p0 = t0() + Duration::days(1);
+    let rt = |secs: i64| Some(t0() + Duration::seconds(secs));
     // Before the stall.
-    d.observe(&trade("BASE", 1, 100.0, 0), p0);
-    d.observe(&trade("COOL", 1, 100.0, 0), p0);
-    assert_eq!(d.observe(&trade("COOL", 2, 110.0, 1), p0).len(), 1);
-    // Consumption resumes 11 minutes later (processing time); event times continue.
+    d.observe_at(&trade("BASE", 1, 100.0, 0), p0, rt(0));
+    d.observe_at(&trade("COOL", 1, 100.0, 0), p0, rt(0));
+    assert_eq!(
+        d.observe_at(&trade("COOL", 2, 110.0, 1), p0, rt(1)).len(),
+        1
+    );
+    // Consumption resumes 11 minutes later (processing time); event and record times continue.
     let p1 = p0 + Duration::seconds(660);
     for i in 0..1100 {
-        d.observe(&trade(&format!("F{}", i % 50), i + 1, 50.0, 2), p1);
+        d.observe_at(&trade(&format!("F{}", i % 50), i + 1, 50.0, 2), p1, rt(2));
     }
-    let lost = d.observe(&trade("BASE", 2, 106.0, 5), p1);
-    let mut dup = d.observe(&trade("COOL", 3, 100.0, 3), p1);
-    dup.extend(d.observe(&trade("COOL", 4, 110.0, 4), p1));
+    // >= 1024 observations since the stall: at least one cleanup ran at p1.
+    assert!(d.stats().trades_accepted >= 1024);
+    let lost = d.observe_at(&trade("BASE", 2, 106.0, 5), p1, rt(5));
+    let mut dup = d.observe_at(&trade("COOL", 3, 100.0, 3), p1, rt(3));
+    dup.extend(d.observe_at(&trade("COOL", 4, 110.0, 4), p1, rt(4)));
     assert_eq!(
         lost.len(),
         1,
