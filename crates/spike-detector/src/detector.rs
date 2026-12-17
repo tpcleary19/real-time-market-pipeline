@@ -43,6 +43,8 @@ pub struct Stats {
     /// Threshold crossings not published because the percentage change (or a price in the
     /// event) was not finite, or overflowed when rounded. No cooldown is started for them.
     pub rejected_nonfinite_change: u64,
+    /// Kafka record times ignored as too far in the future (see `set_max_future_skew_seconds`).
+    pub record_time_ignored: u64,
 }
 
 pub struct Detector {
@@ -56,6 +58,9 @@ pub struct Detector {
     /// Latest Kafka record time seen; the second clock of idle-symbol cleanup.
     record_now: Option<DateTime<Utc>>,
     observed: u64,
+    /// Record times later than `detected_at` + this are ignored (one bogus future CreateTime
+    /// must not disable the record-time protection of idle eviction).
+    max_record_skew: Duration,
     stats: Stats,
 }
 
@@ -91,6 +96,7 @@ impl Detector {
             proc_now: None,
             record_now: None,
             observed: 0,
+            max_record_skew: Duration::seconds(300),
             stats: Stats::default(),
         }
     }
@@ -99,6 +105,12 @@ impl Detector {
     /// Invalid, duplicate and out-of-order trades are dropped and counted; this never panics.
     pub fn observe(&mut self, trade: &Trade, detected_at: DateTime<Utc>) -> Vec<SpikeEvent> {
         self.observe_at(trade, detected_at, None)
+    }
+
+    /// Maximum amount a record time may lie ahead of processing time before it is ignored
+    /// (default 300 s; the service passes `SPIKE_MAX_FUTURE_SKEW_SECONDS`).
+    pub fn set_max_future_skew_seconds(&mut self, secs: i64) {
+        self.max_record_skew = Duration::seconds(secs.clamp(0, 3600));
     }
 
     /// Like [`Self::observe`] with the Kafka record time of the message (`None` = unknown, then
@@ -124,7 +136,23 @@ impl Detector {
         self.observed += 1;
         let proc_now = self.proc_now.map_or(detected_at, |p| p.max(detected_at));
         self.proc_now = Some(proc_now);
-        let record = record_time.filter(|r| timestamp_in_range(*r));
+        let mut record = record_time.filter(|r| timestamp_in_range(*r));
+        if let Some(r) = record
+            && detected_at
+                .checked_add_signed(self.max_record_skew)
+                .is_some_and(|limit| r > limit)
+        {
+            record = None;
+            self.stats.record_time_ignored += 1;
+            let n = self.stats.record_time_ignored;
+            if n.is_power_of_two() {
+                eprintln!(
+                    "{} WARNING ignoring Kafka record time {r} (more than {}s ahead of processing time); {n} so far",
+                    chrono::Local::now(),
+                    self.max_record_skew.num_seconds()
+                );
+            }
+        }
         if let Some(r) = record {
             self.record_now = Some(self.record_now.map_or(r, |n| n.max(r)));
         }
@@ -249,11 +277,22 @@ impl Detector {
         self.windows.values().filter_map(|w| w.latest()).max()
     }
 
-    /// Apply a [`SeedPlan`] to the cooldown table. Every `apply` pair is set to its newest
-    /// valid published event; with `complete` (the topic was read to the end) any other pair
-    /// that is not in `dropped_pairs` is removed (replay artifacts of never-published events).
-    /// A pair whose seeds were all dropped is never reset. A pair with both valid and dropped
-    /// events keeps max(replay-derived, seed): its newest real event is unknown.
+    /// Apply a [`SeedPlan`] to the cooldown table. With `complete` (the topic was read to the
+    /// end) every `apply` pair is set exactly to its newest valid published event, and any
+    /// other pair that is not in `dropped_pairs` is removed (replay artifacts of events that
+    /// were never published). A pair whose seeds were all dropped is never reset. A pair with
+    /// valid and dropped events is set to its newest valid event too: replay regenerates the
+    /// later events (same `event_id`s) from there. Without `complete`, nothing is removed and
+    /// each pair keeps max(replay-derived, seed).
+    /// Partial read that DID reach the high watermark: every `apply` pair (mixed ones too) is
+    /// set exactly to its newest valid event; dropped-only pairs keep the replay value; nothing
+    /// is removed.
+    pub fn apply_seed_plan_reached_end(&mut self, plan: &SeedPlan) {
+        for (sym, dir, at) in &plan.apply {
+            self.cooldown.set(sym, *dir, *at);
+        }
+    }
+
     pub fn apply_seed_plan(&mut self, plan: &SeedPlan, complete: bool) {
         if complete {
             let keep: HashSet<(String, Direction)> = plan
@@ -265,7 +304,7 @@ impl Detector {
             self.cooldown.retain_pairs(&keep);
         }
         for (sym, dir, at) in &plan.apply {
-            if complete && !plan.dropped_pairs.contains(&(sym.clone(), *dir)) {
+            if complete {
                 self.cooldown.set(sym, *dir, *at);
             } else {
                 self.cooldown.seed(sym, *dir, *at);
@@ -473,6 +512,25 @@ mod tests {
         let up = d.observe(&t("B", 2, 110.0, 1), now());
         assert_eq!(up.len(), 1);
         assert_eq!(d.stats().rejected_nonfinite_change, 0);
+    }
+
+    #[test]
+    fn future_record_time_does_not_advance_record_clock() {
+        let mut d = Detector::new(cfg());
+        let p0 = t("X", 0, 1.0, 10).timestamp;
+        let rec = |s: i64| Some(t("X", 0, 1.0, s).timestamp);
+        d.observe_at(&t("A", 1, 100.0, 0), p0, rec(0));
+        // A bogus record time one day ahead of processing time is ignored and counted.
+        d.observe_at(&t("B", 1, 100.0, 1), p0, rec(86_400));
+        assert_eq!(d.stats().record_time_ignored, 1);
+        // Stall: processing time jumps past the window, record times stay close together.
+        let p1 = p0 + Duration::seconds(660);
+        for i in 0..1100 {
+            d.observe_at(&t(&format!("F{}", i % 50), i + 1, 50.0, 2), p1, rec(2));
+        }
+        // A survives (record times close together); B had an untrusted record time, so it is
+        // judged by processing time only and is evicted.
+        assert_eq!(d.symbol_count(), 51);
     }
 
     #[test]

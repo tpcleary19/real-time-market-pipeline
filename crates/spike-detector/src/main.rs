@@ -33,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let consumer = Arc::new(kafka::build_consumer(&settings)?);
     let producer = kafka::build_producer(&settings)?;
     let mut detector = Detector::new(settings.detector_config());
+    detector.set_max_future_skew_seconds(settings.max_future_skew_seconds);
     let mut metrics = Metrics::default();
 
     match kafka::assign_and_warm_up(
@@ -91,11 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     detector.apply_seed_plan(&plan, read.complete);
                     if !read.complete && read.reached_end {
                         // Newest published event of a pair is exact; beats the replay phase.
-                        for (symbol, dir, at) in &plan.apply {
-                            if !plan.dropped_pairs.contains(&(symbol.clone(), *dir)) {
-                                detector.override_cooldown(symbol, *dir, *at);
-                            }
-                        }
+                        detector.apply_seed_plan_reached_end(&plan);
                     }
                     eprintln!(
                         "{} cooldown seeded: {} pair(s) used, {} event(s) ignored (future), {} foreign-schema events skipped, mode={}",

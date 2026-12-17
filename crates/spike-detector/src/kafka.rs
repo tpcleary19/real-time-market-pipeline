@@ -287,7 +287,16 @@ pub async fn assign_and_warm_up(
         };
         resume.insert(p, c);
         let warm_start = if c > 0 {
-            warm_start_offset(consumer, topic, p, c, lookback_ms, &mut ref_ts).await
+            warm_start_offset(
+                consumer,
+                topic,
+                p,
+                c,
+                lookback_ms,
+                s.max_future_skew_seconds,
+                &mut ref_ts,
+            )
+            .await
         } else {
             None
         };
@@ -421,6 +430,7 @@ async fn warm_start_offset(
     p: i32,
     c: i64,
     lookback_ms: i64,
+    max_skew_secs: i64,
     ref_ts: &mut Vec<i64>,
 ) -> Option<i64> {
     let warn = |why: String| {
@@ -453,6 +463,13 @@ async fn warm_start_offset(
         warn("record has no timestamp".into());
         return None;
     };
+    let (ts, future) = clamp_record_ts(ts, Utc::now().timestamp_millis(), max_skew_secs);
+    if future {
+        warn(
+            "its Kafka timestamp is in the future; using wall-clock now for the lookback instead"
+                .into(),
+        );
+    }
     ref_ts.push(ts);
     let mut q = TopicPartitionList::new();
     if let Err(x) = q.add_partition_offset(topic, p, Offset::Offset(ts - lookback_ms)) {
@@ -475,6 +492,17 @@ async fn warm_start_offset(
             None
         }
     }
+}
+
+/// Clamp a Kafka record timestamp (ms) used as a lookback reference to at most `now_ms`.
+/// Returns the clamped value and whether the input was more than `max_skew_secs` ahead of now
+/// (a bogus CreateTime on the last committed record would otherwise move both the warm-up
+/// start and the seed-read start into the future).
+pub fn clamp_record_ts(ts_ms: i64, now_ms: i64, max_skew_secs: i64) -> (i64, bool) {
+    (
+        ts_ms.min(now_ms),
+        ts_ms > now_ms.saturating_add(max_skew_secs.saturating_mul(1000)),
+    )
 }
 
 /// One already-published event; `at` is its `current_timestamp`.
@@ -518,7 +546,7 @@ const SEED_TAIL_RECORDS: i64 = 100_000;
 /// Read the tail of the output topic (records with Kafka timestamp >= `since_ms`, at most the
 /// newest [`SEED_TAIL_RECORDS`] per partition, up to the high watermark at the time of the
 /// call) and return every published event's `(symbol, direction, current_timestamp)`; the
-/// caller filters them with [`filter_seeds`] and keeps the newest usable one per pair. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
+/// caller filters them with [`plan_seeds`], which keeps the newest usable one per pair. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
 /// usable was read (e.g. the topic does not exist) and the caller keeps existing cooldowns.
 pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, String> {
     let topic = s.output_topic.as_str();
@@ -550,8 +578,17 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
     let starts = consumer
         .offsets_for_times(q, t5)
         .map_err(|x| format!("offsets_for_times: {x}"))?;
-    let mut complete = true;
-    let mut reached_end = true;
+    // A start later than wall time can only mean a bogus reference: finding nothing there
+    // proves nothing, so the read must not be treated as authoritative.
+    let future_start = since_ms > Utc::now().timestamp_millis();
+    if future_start {
+        eprintln!(
+            "{} WARNING cooldown seed read starts in the future (since_ms={since_ms}); treating it as incomplete",
+            chrono::Local::now()
+        );
+    }
+    let mut complete = !future_start;
+    let mut reached_end = !future_start;
     let mut assign = TopicPartitionList::new();
     // partition -> exclusive end offset to read up to
     let mut ends: HashMap<i32, i64> = HashMap::new();
@@ -660,4 +697,21 @@ pub fn plan_seeds(events: &[SeedEvent], reference: DateTime<Utc>, max_skew_secs:
     }
     plan.apply = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_record_ts;
+
+    #[test]
+    fn future_record_timestamp_is_clamped_to_now() {
+        assert_eq!(clamp_record_ts(1_000, 5_000, 300), (1_000, false));
+        // Slightly ahead (within skew): clamped, not flagged.
+        assert_eq!(clamp_record_ts(5_200, 5_000, 300), (5_000, false));
+        // 50 minutes ahead: clamped and flagged.
+        assert_eq!(
+            clamp_record_ts(5_000 + 3_000_000, 5_000, 300),
+            (5_000, true)
+        );
+    }
 }
