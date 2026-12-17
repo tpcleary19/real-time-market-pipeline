@@ -46,9 +46,9 @@ impl SymbolWindow {
         }
     }
 
-    pub fn touch(&mut self, at: DateTime<Utc>, record: DateTime<Utc>) {
+    pub fn touch(&mut self, at: DateTime<Utc>, record: Option<DateTime<Utc>>) {
         self.last_activity = Some(at);
-        self.last_record = Some(record);
+        self.last_record = record;
     }
 
     pub fn last_record(&self) -> Option<DateTime<Utc>> {

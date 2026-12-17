@@ -8,6 +8,7 @@
 //! Time is event-time only; `detected_at` is injected so tests are deterministic.
 use crate::cooldown::Cooldown;
 use crate::event::{Direction, SCHEMA_VERSION, SpikeEvent, event_id};
+use crate::kafka::SeedPlan;
 use crate::window::{Admit, Entry, SymbolWindow};
 use chrono::{DateTime, Duration, Utc};
 use market_events::Trade;
@@ -49,7 +50,7 @@ pub struct Detector {
     /// Latest injected processing time (`detected_at`); drives idle-symbol cleanup, so one
     /// symbol's event times can never affect another symbol's state.
     proc_now: Option<DateTime<Utc>>,
-    /// Kafka record time of the latest observed trade; the second clock of idle-symbol cleanup.
+    /// Latest Kafka record time seen; the second clock of idle-symbol cleanup.
     record_now: Option<DateTime<Utc>>,
     observed: u64,
     stats: Stats,
@@ -93,14 +94,12 @@ impl Detector {
 
     /// Feed one trade. Returns 0 or 1 events (up and down cannot both hold against one baseline).
     /// Invalid, duplicate and out-of-order trades are dropped and counted; this never panics.
-    ///
-    /// Without a Kafka record time the trade's own time stands in for it (see [`Self::observe_at`]).
     pub fn observe(&mut self, trade: &Trade, detected_at: DateTime<Utc>) -> Vec<SpikeEvent> {
         self.observe_at(trade, detected_at, None)
     }
 
-    /// Like [`Self::observe`] with the Kafka record time of the message (`None` = unknown, the
-    /// trade time is used). A symbol is evicted as idle only when it is idle by more than the
+    /// Like [`Self::observe`] with the Kafka record time of the message (`None` = unknown, then
+    /// idle eviction for that symbol uses processing time only). A symbol is evicted as idle only when it is idle by more than the
     /// window in BOTH processing time and record time. After a consumer stall or broker outage
     /// the backlog is close together in record time, so state that is still valid in event
     /// time survives; a symbol poisoned by a future-dated trade still recovers, because its
@@ -122,10 +121,10 @@ impl Detector {
         self.observed += 1;
         let proc_now = self.proc_now.map_or(detected_at, |p| p.max(detected_at));
         self.proc_now = Some(proc_now);
-        let record = record_time
-            .filter(|r| timestamp_in_range(*r))
-            .unwrap_or(trade.timestamp);
-        self.record_now = Some(record);
+        let record = record_time.filter(|r| timestamp_in_range(*r));
+        if let Some(r) = record {
+            self.record_now = Some(self.record_now.map_or(r, |n| n.max(r)));
+        }
         if self.observed.is_multiple_of(CLEANUP_EVERY) {
             self.cleanup();
         }
@@ -202,16 +201,18 @@ impl Detector {
         let Some(now) = self.proc_now else { return };
         let min = DateTime::<Utc>::MIN_UTC;
         let cutoff = now.checked_sub_signed(self.window).unwrap_or(min);
-        let record_now = self.record_now;
-        let window = self.window;
+        let record_cutoff = self
+            .record_now
+            .map(|r| r.checked_sub_signed(self.window).unwrap_or(min));
         let before = self.windows.len();
-        // Distance, not difference: with the trade time standing in for an unknown record
-        // time, a poisoned symbol is far AHEAD of the current record and must count as idle.
+        // Idle = idle in processing time AND (when both record times are known) in record time.
         self.windows.retain(|_, w| {
-            w.last_activity().is_some_and(|a| a >= cutoff)
-                || w.last_record()
-                    .zip(record_now)
-                    .is_some_and(|(r, n)| (n - r).abs() <= window)
+            let proc_active = w.last_activity().is_some_and(|a| a >= cutoff);
+            let record_active = match (w.last_record(), record_cutoff) {
+                (Some(r), Some(c)) => r >= c,
+                _ => false,
+            };
+            proc_active || record_active
         });
         self.stats.evicted_symbols += (before - self.windows.len()) as u64;
         let windows = &self.windows;
@@ -224,10 +225,28 @@ impl Detector {
         self.windows.values().filter_map(|w| w.latest()).max()
     }
 
-    /// Forget cooldown state of every pair not in `keep` (pairs whose published seed was
-    /// unusable keep their replay-derived value).
-    pub fn reset_cooldowns_except(&mut self, keep: &HashSet<(String, Direction)>) {
-        self.cooldown.retain_pairs(keep);
+    /// Apply a [`SeedPlan`] to the cooldown table. Every `apply` pair is set to its newest
+    /// valid published event; with `complete` (the topic was read to the end) any other pair
+    /// that is not in `dropped_pairs` is removed (replay artifacts of never-published events).
+    /// A pair whose seeds were all dropped is never reset. A pair with both valid and dropped
+    /// events keeps max(replay-derived, seed): its newest real event is unknown.
+    pub fn apply_seed_plan(&mut self, plan: &SeedPlan, complete: bool) {
+        if complete {
+            let keep: HashSet<(String, Direction)> = plan
+                .apply
+                .iter()
+                .map(|(s, d, _)| (s.clone(), *d))
+                .chain(plan.dropped_pairs.iter().cloned())
+                .collect();
+            self.cooldown.retain_pairs(&keep);
+        }
+        for (sym, dir, at) in &plan.apply {
+            if complete && !plan.dropped_pairs.contains(&(sym.clone(), *dir)) {
+                self.cooldown.set(sym, *dir, *at);
+            } else {
+                self.cooldown.seed(sym, *dir, *at);
+            }
+        }
     }
 
     /// Forget all cooldown state (used before seeding it from already-published events).

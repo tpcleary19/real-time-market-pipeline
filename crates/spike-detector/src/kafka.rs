@@ -477,13 +477,29 @@ async fn warm_start_offset(
     }
 }
 
-/// Cooldown entries recovered from already-published events.
-pub type CooldownSeeds = Vec<(String, Direction, DateTime<Utc>)>;
+/// One already-published event; `at` is its `current_timestamp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedEvent {
+    pub symbol: String,
+    pub direction: Direction,
+    pub at: DateTime<Utc>,
+}
+
+/// What to do with the cooldown table after reading published events (see [`plan_seeds`]).
+#[derive(Debug, Clone, Default)]
+pub struct SeedPlan {
+    /// Per pair with at least one valid event: the newest valid `at`.
+    pub apply: Vec<(String, Direction, DateTime<Utc>)>,
+    /// Pairs with at least one event dropped as bogus (valid ones or not).
+    pub dropped_pairs: std::collections::HashSet<(String, Direction)>,
+    /// Number of individual events ignored.
+    pub ignored: usize,
+}
 
 /// Result of reading the tail of the output topic.
 pub struct SeedRead {
     /// Every published event read (symbol, direction, `current_timestamp`), unfiltered.
-    pub seeds: CooldownSeeds,
+    pub seeds: Vec<SeedEvent>,
     /// True only if everything from `since_ms` to the high watermark was read. A partial read
     /// (tail cap or time budget) must only be MERGED into existing cooldowns, never replace them.
     pub complete: bool,
@@ -564,7 +580,7 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
             ends.insert(p, high);
         }
     }
-    let mut events: CooldownSeeds = Vec::new();
+    let mut events: Vec<SeedEvent> = Vec::new();
     let mut foreign_schema = 0u64;
     if !ends.is_empty() {
         consumer
@@ -592,7 +608,11 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
                             // Every event is kept: the future-skew filter must judge them one
                             // at a time, because the newest of a pair may be unusable while
                             // an older one is valid.
-                            events.push((ev.symbol, ev.direction, ev.current_timestamp));
+                            events.push(SeedEvent {
+                                symbol: ev.symbol,
+                                direction: ev.direction,
+                                at: ev.current_timestamp,
+                            });
                         }
                     }
                     if ends
@@ -617,29 +637,27 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
     })
 }
 
-/// Judge published events one at a time. An event whose `current_timestamp` is later than
-/// `reference + max_skew` is dropped (it would suppress real spikes for that pair). Returns
-/// `(kept, ignored)`: `kept` holds, per `(symbol, direction)`, the newest event that is within
-/// the limit; `ignored` holds every dropped event. A pair that appears in `ignored` but not in
-/// `kept` has no usable seed and its replay-derived cooldown must be left alone.
-pub fn filter_seeds(
-    events: CooldownSeeds,
-    reference: DateTime<Utc>,
-    max_skew_secs: i64,
-) -> (CooldownSeeds, CooldownSeeds) {
+/// Judge published events one at a time. An event is valid iff its `at` is not later than
+/// `reference + max_skew_secs`; later ones would suppress real spikes for that pair and are
+/// ignored. Filtering is per event, never per pair: the newest event of a pair may be bogus
+/// while an older one is valid (for example after a crash during fast catch-up).
+pub fn plan_seeds(events: &[SeedEvent], reference: DateTime<Utc>, max_skew_secs: i64) -> SeedPlan {
     let limit = reference.checked_add_signed(ChronoDuration::seconds(max_skew_secs));
     let mut newest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
-    let mut ignored = Vec::new();
-    for (sym, dir, at) in events {
-        if limit.is_none_or(|l| at <= l) {
-            let slot = newest.entry((sym, dir)).or_insert(at);
-            if at > *slot {
-                *slot = at;
+    let mut plan = SeedPlan::default();
+    for e in events {
+        if limit.is_none_or(|l| e.at <= l) {
+            let slot = newest
+                .entry((e.symbol.clone(), e.direction))
+                .or_insert(e.at);
+            if e.at > *slot {
+                *slot = e.at;
             }
         } else {
-            ignored.push((sym, dir, at));
+            plan.ignored += 1;
+            plan.dropped_pairs.insert((e.symbol.clone(), e.direction));
         }
     }
-    let kept = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
-    (kept, ignored)
+    plan.apply = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
+    plan
 }
