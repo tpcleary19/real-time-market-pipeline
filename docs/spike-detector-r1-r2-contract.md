@@ -53,12 +53,18 @@ impl Detector {
     ///  - if `complete` (the topic tail was read to the high watermark): every OTHER pair that is neither in `plan.apply` nor in `plan.dropped_pairs` is removed (replay artifacts of events that were never published);
     ///  - if not `complete`: no removal at all; `apply` pairs get max(existing, at)... see below;
     ///  - a pair in `dropped_pairs` but not in `apply` keeps its replay-derived value in both modes;
-    ///  - a pair in BOTH `apply` and `dropped_pairs` (valid older seed, bogus newer one) uses max(existing replay-derived, at) even when `complete`, because the newest real event is unknown and a duplicate inside a real cooldown is worse than a suppressed spike.
+    ///  - a pair in BOTH `apply` and `dropped_pairs` (valid older seed, newer one beyond reference + skew) is treated like any apply pair: on a complete read it is set EXACTLY to `at`. RULING CHANGE (review R1/R2): the newer event lies after the committed record, so at that offset the real cooldown state is the newest VALID `at`; the replay will regenerate the later event with the same event_id. A replay-derived value later than `at` is a cold-start artifact and must not survive.
     pub fn apply_seed_plan(&mut self, plan: &SeedPlan, complete: bool);
 }
 ```
 
-Partial-read rule (`complete == false`): for `apply` pairs use max(existing replay-derived, seed `at`) as today. Complete-read rule: for `apply` pairs use exactly `at` (the replay-derived phase can be later than the real one, which was the earlier finding).
+Partial-read rule (`complete == false`): for `apply` pairs use max(existing replay-derived, seed `at`) as today, EXCEPT where the read reached the high watermark (`reached_end`): then every apply pair, including mixed pairs, is overridden exactly to `at`; dropped-only pairs keep the replay value. Complete-read rule: for `apply` pairs use exactly `at`.
+
+## Record-time sanity (review R1/R2, finding 2)
+`record_time` values later than `detected_at + max_future_skew` (config, default 300 s) must be ignored for `latest_record_time` (they must not advance it), so one bogus future CreateTime cannot disable the R1 protection for the process lifetime. Count/log ignored record times (rate-limited).
+
+## Known limitation (review finding 3)
+`latest_record_time` is a global max across partitions; after a stall longer than the window a partition that drains late can see its symbols evicted early. Document; per-partition record time is a possible follow-up.
 
 `filter_seeds` may be kept as a thin wrapper or removed; `main.rs` must use `plan_seeds` + `apply_seed_plan`. The old global `reset_cooldowns()` call in `main.rs` goes away.
 
