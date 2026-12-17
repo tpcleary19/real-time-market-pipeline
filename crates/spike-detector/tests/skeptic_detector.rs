@@ -284,15 +284,24 @@ fn skeptic_year_bounds_are_exact() {
 fn skeptic_symbol_byte_bounds_and_odd_chars() {
     let now = t0();
     let mut accepted = Vec::new();
-    let cases = [
-        "X".repeat(32),        // 32 bytes: ok
-        "X".repeat(33),        // 33: reject
-        "€".repeat(10) + "XX", // non-ASCII: reject (symbols are ASCII graphic only)
-        "€".repeat(11),        // 33 bytes: reject
-        "AAPL\u{0007}".into(), // control: reject
-        "AAPL\u{200B}".into(), // zero-width space: reject
-        " AAPL".into(),        // leading space: reject
-        "AAPL\u{202E}".into(), // RTL override: reject
+    // Rule (round 2): 1..=32 bytes, every byte ASCII graphic 0x21..=0x7E.
+    let cases: [(String, bool); 16] = [
+        ("X".repeat(32), true),  // 32 bytes
+        ("X".repeat(33), false), // 33 bytes
+        ("!".into(), true),      // 0x21, lowest graphic
+        ("~".into(), true),      // 0x7E, highest graphic
+        ("BRK.B".into(), true),
+        ("brk/b-w".into(), true),
+        ("".into(), false),
+        (" AAPL".into(), false),        // leading space (0x20)
+        ("AA PL".into(), false),        // inner space
+        ("AAPL\u{7f}".into(), false),   // DEL
+        ("AAPL\u{0007}".into(), false), // control
+        ("AAPL\u{200B}".into(), false), // zero-width space
+        ("AAPL\u{202E}".into(), false), // RTL override
+        ("\u{0410}APL".into(), false),  // Cyrillic A lookalike
+        ("€".repeat(10) + "XX", false), // 32 bytes but non-ASCII
+        ("AAPL\u{00A0}".into(), false), // no-break space
     ];
     for (s, ok) in &cases {
         let mut d = Detector::new(cfg(600, 600));
@@ -305,8 +314,7 @@ fn skeptic_symbol_byte_bounds_and_odd_chars() {
         );
         accepted.push(d.symbol_count());
     }
-    // Only the 32-byte ASCII-graphic symbol is valid.
-    assert_eq!(accepted, vec![0]);
+    assert_eq!(accepted.iter().sum::<usize>(), 5);
 }
 
 #[test]
@@ -318,30 +326,37 @@ fn skeptic_trade_id_extremes() {
     assert!(e[0].event_id.starts_with(&format!("I-UP-{}-", i64::MAX)));
 }
 
-// ---- Round 3: processing-time eviction ----
+// ---- Round 3: processing-time eviction (R1) ----
 
-/// Idle eviction now runs on PROCESSING time. If consumption stalls for longer than the
-/// window (broker outage, long GC/pause, network partition) while event times do not move,
-/// the first cleanup after the stall evicts every symbol not yet touched since the stall,
-/// even though their windows and cooldowns are still current in event time.
-/// (a) a baseline that is 5 s old in event time is gone, so a real spike is lost;
-/// (b) a cooldown 3 s old in event time is pruned, so a second UP fires inside the cooldown.
+/// Consumer stall longer than the window (broker outage, long GC/pause, network partition):
+/// processing time (`detected_at`) jumps by 660 s, but the backlog's Kafka record times are
+/// close together and event time continues from before the stall. Every trade is fed with its
+/// record time (== its trade time, like a live feed), as the service does via `observe_at`.
+/// The first cleanup after the stall must NOT evict state that is current in event/record time:
+/// (a) a baseline 5 s old in event time must still be there, so the 6 % move is a spike;
+/// (b) a cooldown 3 s old in event time must still be there, so no second UP fires.
 #[test]
 fn skeptic_processing_stall_keeps_event_time_state() {
     let mut d = Detector::new(cfg(600, 600));
     let p0 = t0() + Duration::days(1);
+    let rt = |secs: i64| Some(t0() + Duration::seconds(secs));
     // Before the stall.
-    d.observe(&trade("BASE", 1, 100.0, 0), p0);
-    d.observe(&trade("COOL", 1, 100.0, 0), p0);
-    assert_eq!(d.observe(&trade("COOL", 2, 110.0, 1), p0).len(), 1);
-    // Consumption resumes 11 minutes later (processing time); event times continue.
+    d.observe_at(&trade("BASE", 1, 100.0, 0), p0, rt(0));
+    d.observe_at(&trade("COOL", 1, 100.0, 0), p0, rt(0));
+    assert_eq!(
+        d.observe_at(&trade("COOL", 2, 110.0, 1), p0, rt(1)).len(),
+        1
+    );
+    // Consumption resumes 11 minutes later (processing time); event and record times continue.
     let p1 = p0 + Duration::seconds(660);
     for i in 0..1100 {
-        d.observe(&trade(&format!("F{}", i % 50), i + 1, 50.0, 2), p1);
+        d.observe_at(&trade(&format!("F{}", i % 50), i + 1, 50.0, 2), p1, rt(2));
     }
-    let lost = d.observe(&trade("BASE", 2, 106.0, 5), p1);
-    let mut dup = d.observe(&trade("COOL", 3, 100.0, 3), p1);
-    dup.extend(d.observe(&trade("COOL", 4, 110.0, 4), p1));
+    // >= 1024 observations since the stall: at least one cleanup ran at p1.
+    assert!(d.stats().trades_accepted >= 1024);
+    let lost = d.observe_at(&trade("BASE", 2, 106.0, 5), p1, rt(5));
+    let mut dup = d.observe_at(&trade("COOL", 3, 100.0, 3), p1, rt(3));
+    dup.extend(d.observe_at(&trade("COOL", 4, 110.0, 4), p1, rt(4)));
     assert_eq!(
         lost.len(),
         1,

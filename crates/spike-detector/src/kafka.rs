@@ -287,7 +287,16 @@ pub async fn assign_and_warm_up(
         };
         resume.insert(p, c);
         let warm_start = if c > 0 {
-            warm_start_offset(consumer, topic, p, c, lookback_ms, &mut ref_ts).await
+            warm_start_offset(
+                consumer,
+                topic,
+                p,
+                c,
+                lookback_ms,
+                s.max_future_skew_seconds,
+                &mut ref_ts,
+            )
+            .await
         } else {
             None
         };
@@ -380,7 +389,11 @@ pub async fn assign_and_warm_up(
             if let Parsed::Trade(t) =
                 parse_trade(msg.payload(), reference, s.max_future_skew_seconds)
             {
-                detector.observe(&t, Utc::now()); // events intentionally discarded
+                let rec = msg
+                    .timestamp()
+                    .to_millis()
+                    .and_then(DateTime::from_timestamp_millis);
+                detector.observe_at(&t, Utc::now(), rec); // events intentionally discarded
             }
             replayed += 1;
         }
@@ -417,6 +430,7 @@ async fn warm_start_offset(
     p: i32,
     c: i64,
     lookback_ms: i64,
+    max_skew_secs: i64,
     ref_ts: &mut Vec<i64>,
 ) -> Option<i64> {
     let warn = |why: String| {
@@ -449,6 +463,30 @@ async fn warm_start_offset(
         warn("record has no timestamp".into());
         return None;
     };
+    let (clamped, future) = clamp_record_ts(ts, Utc::now().timestamp_millis(), max_skew_secs);
+    let ts = if future {
+        // A bogus future CreateTime: clamping to now would still land on this very record
+        // (the only one at or after now - lookback). Its own trade time is the better
+        // reference for "when did this record really happen"; fall back to now if unreadable.
+        let trade_ms = msg
+            .payload()
+            .and_then(|b| serde_json::from_slice::<Trade>(b).ok())
+            .map(|t| t.timestamp.timestamp_millis())
+            .filter(|t| *t <= clamped);
+        eprintln!(
+            "{} WARNING partition {p}: Kafka timestamp of committed record {} is in the future; using {} for the warm-up lookback",
+            chrono::Local::now(),
+            c - 1,
+            if trade_ms.is_some() {
+                "its trade time"
+            } else {
+                "wall-clock now"
+            }
+        );
+        trade_ms.unwrap_or(clamped)
+    } else {
+        clamped
+    };
     ref_ts.push(ts);
     let mut q = TopicPartitionList::new();
     if let Err(x) = q.add_partition_offset(topic, p, Offset::Offset(ts - lookback_ms)) {
@@ -473,12 +511,40 @@ async fn warm_start_offset(
     }
 }
 
-/// Cooldown entries recovered from already-published events.
-pub type CooldownSeeds = Vec<(String, Direction, DateTime<Utc>)>;
+/// Clamp a Kafka record timestamp (ms) used as a lookback reference to at most `now_ms`.
+/// Returns the clamped value and whether the input was more than `max_skew_secs` ahead of now
+/// (a bogus CreateTime on the last committed record would otherwise move both the warm-up
+/// start and the seed-read start into the future).
+pub fn clamp_record_ts(ts_ms: i64, now_ms: i64, max_skew_secs: i64) -> (i64, bool) {
+    (
+        ts_ms.min(now_ms),
+        ts_ms > now_ms.saturating_add(max_skew_secs.saturating_mul(1000)),
+    )
+}
+
+/// One already-published event; `at` is its `current_timestamp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedEvent {
+    pub symbol: String,
+    pub direction: Direction,
+    pub at: DateTime<Utc>,
+}
+
+/// What to do with the cooldown table after reading published events (see [`plan_seeds`]).
+#[derive(Debug, Clone, Default)]
+pub struct SeedPlan {
+    /// Per pair with at least one valid event: the newest valid `at`.
+    pub apply: Vec<(String, Direction, DateTime<Utc>)>,
+    /// Pairs with at least one event dropped as bogus (valid ones or not).
+    pub dropped_pairs: std::collections::HashSet<(String, Direction)>,
+    /// Number of individual events ignored.
+    pub ignored: usize,
+}
 
 /// Result of reading the tail of the output topic.
 pub struct SeedRead {
-    pub seeds: CooldownSeeds,
+    /// Every published event read (symbol, direction, `current_timestamp`), unfiltered.
+    pub seeds: Vec<SeedEvent>,
     /// True only if everything from `since_ms` to the high watermark was read. A partial read
     /// (tail cap or time budget) must only be MERGED into existing cooldowns, never replace them.
     pub complete: bool,
@@ -496,8 +562,8 @@ const SEED_TAIL_RECORDS: i64 = 100_000;
 
 /// Read the tail of the output topic (records with Kafka timestamp >= `since_ms`, at most the
 /// newest [`SEED_TAIL_RECORDS`] per partition, up to the high watermark at the time of the
-/// call) and return, per `(symbol, direction)`, the latest published event's
-/// `current_timestamp`. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
+/// call) and return every published event's `(symbol, direction, current_timestamp)`; the
+/// caller filters them with [`plan_seeds`], which keeps the newest usable one per pair. Never publishes. Bounded by [`SEED_BUDGET`]. `Err` means nothing
 /// usable was read (e.g. the topic does not exist) and the caller keeps existing cooldowns.
 pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, String> {
     let topic = s.output_topic.as_str();
@@ -529,8 +595,17 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
     let starts = consumer
         .offsets_for_times(q, t5)
         .map_err(|x| format!("offsets_for_times: {x}"))?;
-    let mut complete = true;
-    let mut reached_end = true;
+    // A start later than wall time can only mean a bogus reference: finding nothing there
+    // proves nothing, so the read must not be treated as authoritative.
+    let future_start = since_ms > Utc::now().timestamp_millis();
+    if future_start {
+        eprintln!(
+            "{} WARNING cooldown seed read starts in the future (since_ms={since_ms}); treating it as incomplete",
+            chrono::Local::now()
+        );
+    }
+    let mut complete = !future_start;
+    let mut reached_end = !future_start;
     let mut assign = TopicPartitionList::new();
     // partition -> exclusive end offset to read up to
     let mut ends: HashMap<i32, i64> = HashMap::new();
@@ -559,7 +634,7 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
             ends.insert(p, high);
         }
     }
-    let mut latest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut events: Vec<SeedEvent> = Vec::new();
     let mut foreign_schema = 0u64;
     if !ends.is_empty() {
         consumer
@@ -584,12 +659,14 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
                         if ev.schema_version != crate::event::SCHEMA_VERSION {
                             foreign_schema += 1;
                         } else {
-                            let slot = latest
-                                .entry((ev.symbol, ev.direction))
-                                .or_insert(ev.current_timestamp);
-                            if ev.current_timestamp > *slot {
-                                *slot = ev.current_timestamp;
-                            }
+                            // Every event is kept: the future-skew filter must judge them one
+                            // at a time, because the newest of a pair may be unusable while
+                            // an older one is valid.
+                            events.push(SeedEvent {
+                                symbol: ev.symbol,
+                                direction: ev.direction,
+                                at: ev.current_timestamp,
+                            });
                         }
                     }
                     if ends
@@ -607,22 +684,51 @@ pub fn read_cooldown_seeds(s: &Settings, since_ms: i64) -> Result<SeedRead, Stri
         }
     }
     Ok(SeedRead {
-        seeds: latest.into_iter().map(|((s, d), t)| (s, d, t)).collect(),
+        seeds: events,
         complete,
         reached_end,
         foreign_schema,
     })
 }
 
-/// Drop seeds whose `current_timestamp` is later than `reference + max_skew`: a seed from the
-/// future would suppress real spikes for that pair. Returns `(kept, ignored)`.
-pub fn filter_seeds(
-    seeds: CooldownSeeds,
-    reference: DateTime<Utc>,
-    max_skew_secs: i64,
-) -> (CooldownSeeds, Vec<(String, Direction, DateTime<Utc>)>) {
+/// Judge published events one at a time. An event is valid iff its `at` is not later than
+/// `reference + max_skew_secs`; later ones would suppress real spikes for that pair and are
+/// ignored. Filtering is per event, never per pair: the newest event of a pair may be bogus
+/// while an older one is valid (for example after a crash during fast catch-up).
+pub fn plan_seeds(events: &[SeedEvent], reference: DateTime<Utc>, max_skew_secs: i64) -> SeedPlan {
     let limit = reference.checked_add_signed(ChronoDuration::seconds(max_skew_secs));
-    seeds
-        .into_iter()
-        .partition(|(_, _, at)| limit.is_none_or(|l| *at <= l))
+    let mut newest: HashMap<(String, Direction), DateTime<Utc>> = HashMap::new();
+    let mut plan = SeedPlan::default();
+    for e in events {
+        if limit.is_none_or(|l| e.at <= l) {
+            let slot = newest
+                .entry((e.symbol.clone(), e.direction))
+                .or_insert(e.at);
+            if e.at > *slot {
+                *slot = e.at;
+            }
+        } else {
+            plan.ignored += 1;
+            plan.dropped_pairs.insert((e.symbol.clone(), e.direction));
+        }
+    }
+    plan.apply = newest.into_iter().map(|((s, d), t)| (s, d, t)).collect();
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_record_ts;
+
+    #[test]
+    fn future_record_timestamp_is_clamped_to_now() {
+        assert_eq!(clamp_record_ts(1_000, 5_000, 300), (1_000, false));
+        // Slightly ahead (within skew): clamped, not flagged.
+        assert_eq!(clamp_record_ts(5_200, 5_000, 300), (5_000, false));
+        // 50 minutes ahead: clamped and flagged.
+        assert_eq!(
+            clamp_record_ts(5_000 + 3_000_000, 5_000, 300),
+            (5_000, true)
+        );
+    }
 }
