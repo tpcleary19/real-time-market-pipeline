@@ -73,24 +73,47 @@ fn skeptic_percentage_change_overflow_stays_a_number() {
 }
 
 /// Same root cause as `skeptic_processing_stall_keeps_event_time_state`, different trigger:
-/// no stall at all, just the wall clock jumping forward by more than the window. This is what
-/// the docs' own remedy for a drifted WSL2 clock (`sudo hwclock -s`) does when the drift is
-/// larger than the window. Every symbol whose last accepted trade predates the jump is evicted
-/// at the next cleanup, so a 6 % move against a baseline 5 s earlier (event time) is lost.
+/// no stall at all, just the detector host's wall clock jumping forward by more than the window
+/// (the docs' own remedy for a drifted WSL2 clock, `sudo hwclock -s`, when the drift exceeds the
+/// window). Records come from a producer whose clock is NOT affected, so their Kafka record
+/// times stay close together, and event time continues. Every symbol whose last accepted trade
+/// predates the jump must survive the next cleanup: a 6 % move against a baseline 5 s earlier
+/// (event time) must still be detected, and a 3 s old cooldown must still suppress.
 #[test]
 fn skeptic_wall_clock_jump_forward_keeps_windows() {
     let mut d = Detector::new(cfg(600, 600));
     let before = t0() + Cd::days(1);
-    d.observe(&trade("BASE", 1, 100.0, 0), before);
+    let rt = |secs: i64| Some(t0() + Cd::seconds(secs));
+    d.observe_at(&trade("BASE", 1, 100.0, 0), before, rt(0));
+    d.observe_at(&trade("COOL", 1, 100.0, 0), before, rt(0));
+    assert_eq!(
+        d.observe_at(&trade("COOL", 2, 110.0, 1), before, rt(1))
+            .len(),
+        1
+    );
     let after = before + Cd::seconds(700); // clock corrected forward by ~12 min
     for i in 0..1100 {
-        d.observe(&trade(&format!("F{}", i % 50), i + 1, 50.0, 1), after);
+        d.observe_at(
+            &trade(&format!("F{}", i % 50), i + 1, 50.0, 1),
+            after,
+            rt(1),
+        );
     }
-    let ev = d.observe(&trade("BASE", 2, 106.0, 5), after);
+    assert!(
+        d.stats().trades_accepted >= 1024,
+        "a cleanup ran after the jump"
+    );
+    let ev = d.observe_at(&trade("BASE", 2, 106.0, 5), after, rt(5));
     assert_eq!(
         ev.len(),
         1,
         "6% move 5 s after baseline lost after a clock jump"
+    );
+    let mut dup = d.observe_at(&trade("COOL", 3, 100.0, 3), after, rt(3));
+    dup.extend(d.observe_at(&trade("COOL", 4, 110.0, 4), after, rt(4)));
+    assert!(
+        dup.is_empty(),
+        "COOL: second UP 3 s after the first, inside the cooldown"
     );
 }
 
